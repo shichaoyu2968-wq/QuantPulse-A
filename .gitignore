@@ -1,0 +1,26 @@
+# PyInstaller & packaging artifacts (never push large binaries to git)
+dist/
+build/
+*.exe
+*.zip
+*.spec
+
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Local runtime state & temporary files
+watchlist_config.json
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE & OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
