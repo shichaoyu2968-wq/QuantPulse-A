@@ -69,31 +69,43 @@ QuantPulse-A/
 
 - **日简单收益率与对数收益率**：
 
-$$R_t = \frac{P_t - P_{t-1}}{P_{t-1}}, \qquad r_t = \ln\left(\frac{P_t}{P_{t-1}}\right)$$
+```math
+R_t = \frac{P_t - P_{t-1}}{P_{t-1}}, \qquad r_t = \ln\left(\frac{P_t}{P_{t-1}}\right)
+```
 
-- **年化波动率**（以每年 $252$ 个交易日折算）：
+- **年化波动率**（以每年 252 个交易日折算）：
 
-$$\sigma_{\text{ann}} = \sqrt{252} \cdot \sqrt{\frac{1}{N-1}\sum_{t=1}^{N}(R_t - \bar{R})^2}$$
+```math
+\sigma_{\text{ann}} = \sqrt{252} \cdot \sqrt{\frac{1}{N-1}\sum_{t=1}^{N}(R_t - \bar{R})^2}
+```
 
 - **最大回撤（Max Drawdown）**：
 
-$$\text{MDD} = \min_{t \in [1, N]} \left(\frac{P_t}{\max_{1 \le s \le t} P_s} - 1\right)$$
+```math
+\text{MDD} = \min_{t \in [1, N]} \left(\frac{P_t}{\max_{1 \le s \le t} P_s} - 1\right)
+```
 
-- **年化夏普比率（Sharpe Ratio）**（默认无风险利率 $r_f = 2.0\%$）：
+- **年化夏普比率（Sharpe Ratio）**（默认无风险利率 `r_f = 2.0%`）：
 
-$$\text{Sharpe} = \frac{\bar{R} - r_f / 252}{\sigma_R} \cdot \sqrt{252}$$
+```math
+\text{Sharpe} = \frac{\bar{R} - r_f / 252}{\sigma_R} \cdot \sqrt{252}
+```
 
 - **单日 95% 历史在险价值（Historical VaR）**：
 
-$$\text{VaR}_{95\%} = Q_{0.05}\left(\{R_t\}_{t=1}^{N}\right)$$
+```math
+\text{VaR}_{95\%} = Q_{0.05}\left(\lbrace R_t \rbrace_{t=1}^{N}\right)
+```
 
 ---
 
 ### 2. 事件研究（Event Study）
 
-对于第 $i$ 次异动触发事件（触发日索引为 $t_i$），其后第 $h \in \{5, 10, 20\}$ 个交易日的持有期收益率及样本统计量定义为：
+对于第 $i$ 次异动触发事件（触发日索引为 $t_i$），其后第 $h \in \lbrace 5, 10, 20 \rbrace$ 个交易日的持有期收益率及样本统计量定义为：
 
-$$R_{i, h} = \frac{P_{t_i + h}}{P_{t_i}} - 1, \qquad \overline{R}_h = \frac{1}{M_h}\sum_{i=1}^{M_h} R_{i, h}, \qquad \text{WinRate}_h = \frac{1}{M_h}\sum_{i=1}^{M_h} \mathbb{I}(R_{i, h} > 0)$$
+```math
+R_{i, h} = \frac{P_{t_i + h}}{P_{t_i}} - 1, \qquad \overline{R}_h = \frac{1}{M_h}\sum_{i=1}^{M_h} R_{i, h}, \qquad \text{WinRate}_h = \frac{1}{M_h}\sum_{i=1}^{M_h} \mathbb{I}(R_{i, h} > 0)
+```
 
 ---
 
@@ -101,55 +113,81 @@ $$R_{i, h} = \frac{P_{t_i + h}}{P_{t_i}} - 1, \qquad \overline{R}_h = \frac{1}{M
 
 - **ADF 单位根检验回归方程**：
 
-$$\Delta r_t = \alpha + \gamma r_{t-1} + \sum_{k=1}^{p} \delta_k \Delta r_{t-k} + \varepsilon_t$$
+```math
+\Delta r_t = \alpha + \gamma r_{t-1} + \sum_{k=1}^{p} \delta_k \Delta r_{t-k} + \varepsilon_t
+```
 
 原假设 $H_0: \gamma = 0$（存在单位根 / 非平稳），若 $p < 0.05$ 则拒绝原假设，判定对数收益率序列平稳。
 
 - **Hurst 指数（重标极差法 R/S）**：
 
-$$\mathbb{E}\left[\frac{R(n)}{S(n)}\right] \propto n^{H}$$
+```math
+\mathbb{E}\left[\frac{R(n)}{S(n)}\right] \propto n^{H}
+```
 
 通过对 $\ln\overline{(R/S)_n}$ 关于 $\ln n$ 做线性回归估计斜率 $H$：$H > 0.55$ 偏向趋势持续，$H < 0.45$ 偏向均值回归，$H \approx 0.50$ 近似随机游走。
 
 - **GARCH(1,1) 条件方差与多步预测**：
 
-$$r_t^{(\%)} = 100 \cdot r_t = \mu + \varepsilon_t, \qquad \varepsilon_t = \sigma_t z_t$$
+```math
+r_t^{(\%)} = 100 \cdot r_t = \mu + \varepsilon_t, \qquad \varepsilon_t = \sigma_t z_t
+```
 
-$$\sigma_t^2 = \omega + \alpha \varepsilon_{t-1}^2 + \beta \sigma_{t-1}^2 \quad (\omega > 0,\ \alpha \ge 0,\ \beta \ge 0,\ \alpha + \beta < 1)$$
+```math
+\sigma_t^2 = \omega + \alpha \varepsilon_{t-1}^2 + \beta \sigma_{t-1}^2 \quad (\omega > 0,\ \alpha \ge 0,\ \beta \ge 0,\ \alpha + \beta < 1)
+```
 
 未来 $k$ 步条件方差递推预测（当 $\alpha + \beta < 1$ 时收敛至长期无条件方差 $\bar{\sigma}^2 = \frac{\omega}{1 - \alpha - \beta}$）：
 
-$$\mathbb{E}_T[\sigma_{T+k}^2] = \bar{\sigma}^2 + (\alpha + \beta)^{k-1}\left(\mathbb{E}_T[\sigma_{T+1}^2] - \bar{\sigma}^2\right)$$
+```math
+\mathbb{E}_T[\sigma_{T+k}^2] = \bar{\sigma}^2 + (\alpha + \beta)^{k-1}\left(\mathbb{E}_T[\sigma_{T+1}^2] - \bar{\sigma}^2\right)
+```
 
 ---
 
 ### 4. Black-Scholes-Merton 定价、Greeks、隐含波动率与 PCR
 
-设标的现价 $S$、行权价 $K$、剩余到期时间 $T$（年）、无风险利率 $r$、连续股息率 $q$（默认 $0$）、年化波动率 $\sigma$：
+设标的现价 $S$、行权价 $K$、剩余到期时间 $T$（年）、无风险利率 $r$、连续股息率 $q$（默认 0）、年化波动率 $\sigma$：
 
-$$d_1 = \frac{\ln(S/K) + \left(r - q + \tfrac{1}{2}\sigma^2\right)T}{\sigma\sqrt{T}}, \qquad d_2 = d_1 - \sigma\sqrt{T}$$
+```math
+d_1 = \frac{\ln(S/K) + \left(r - q + \tfrac{1}{2}\sigma^2\right)T}{\sigma\sqrt{T}}, \qquad d_2 = d_1 - \sigma\sqrt{T}
+```
 
 - **欧式认购（Call）与认沽（Put）理论价格**：
 
-$$C = S e^{-qT} N(d_1) - K e^{-rT} N(d_2), \qquad P = K e^{-rT} N(-d_2) - S e^{-qT} N(-d_1)$$
+```math
+C = S e^{-qT} N(d_1) - K e^{-rT} N(d_2), \qquad P = K e^{-rT} N(-d_2) - S e^{-qT} N(-d_1)
+```
 
-- **五大希腊字母（Greeks）**（其中 $\phi(\cdot)$ 为标准正态密度函数，Vega 与 Rho 按变动 $1\%$ 展示，Theta 按自然日折算）：
+- **五大希腊字母（Greeks）**（其中 $\phi(\cdot)$ 为标准正态密度函数，Vega 与 Rho 按变动 1% 展示，Theta 按自然日折算）：
 
-$$\Delta_{\text{call}} = e^{-qT}N(d_1), \qquad \Delta_{\text{put}} = e^{-qT}\left(N(d_1)-1\right)$$
+```math
+\Delta_{\text{call}} = e^{-qT}N(d_1), \qquad \Delta_{\text{put}} = e^{-qT}\left(N(d_1)-1\right)
+```
 
-$$\Gamma = \frac{e^{-qT}\phi(d_1)}{S\sigma\sqrt{T}}, \qquad \nu_{1\%} = \frac{S e^{-qT}\phi(d_1)\sqrt{T}}{100}$$
+```math
+\Gamma = \frac{e^{-qT}\phi(d_1)}{S\sigma\sqrt{T}}, \qquad \nu_{1\%} = \frac{S e^{-qT}\phi(d_1)\sqrt{T}}{100}
+```
 
-$$\Theta_{\text{call, day}} = \frac{1}{365}\left(-\frac{S e^{-qT}\phi(d_1)\sigma}{2\sqrt{T}} - rKe^{-rT}N(d_2) + qSe^{-qT}N(d_1)\right)$$
+```math
+\Theta_{\text{call, day}} = \frac{1}{365}\left(-\frac{S e^{-qT}\phi(d_1)\sigma}{2\sqrt{T}} - rKe^{-rT}N(d_2) + qSe^{-qT}N(d_1)\right)
+```
 
-$$\rho_{\text{call}, 1\%} = \frac{K T e^{-rT} N(d_2)}{100}, \qquad \rho_{\text{put}, 1\%} = -\frac{K T e^{-rT} N(-d_2)}{100}$$
+```math
+\rho_{\text{call}, 1\%} = \frac{K T e^{-rT} N(d_2)}{100}, \qquad \rho_{\text{put}, 1\%} = -\frac{K T e^{-rT} N(-d_2)}{100}
+```
 
 - **隐含波动率（IV）数值反解**：在无套利价格边界内，利用 `scipy.optimize.brentq` 求解方程
 
-$$V_{\text{BSM}}(S, K, T, r, \sigma_{\text{IV}}) - V_{\text{market}} = 0$$
+```math
+V_{\text{BSM}}(S, K, T, r, \sigma_{\text{IV}}) - V_{\text{market}} = 0
+```
 
 - **PCR 市场情绪指标**：
 
-$$\text{PCR}_{\text{vol}} = \frac{\sum \text{Vol}_{\text{put}}}{\sum \text{Vol}_{\text{call}}}, \qquad \text{PCR}_{\text{oi}} = \frac{\sum \text{OI}_{\text{put}}}{\sum \text{OI}_{\text{call}}}, \qquad \text{PCR}_{\text{composite}} = \frac{\text{PCR}_{\text{vol}} + \text{PCR}_{\text{oi}}}{2}$$
+```math
+\text{PCR}_{\text{vol}} = \frac{\sum \text{Vol}_{\text{put}}}{\sum \text{Vol}_{\text{call}}}, \qquad \text{PCR}_{\text{oi}} = \frac{\sum \text{OI}_{\text{put}}}{\sum \text{OI}_{\text{call}}}, \qquad \text{PCR}_{\text{composite}} = \frac{\text{PCR}_{\text{vol}} + \text{PCR}_{\text{oi}}}{2}
+```
 
 ---
 
