@@ -17,32 +17,32 @@ from data_loader import (
 
 SECTOR_FACTOR_SPECS: list[dict[str, Any]] = [
     {
-        "key": "momentum",
-        "col": "趋势动量分",
-        "name": "趋势动量",
-        "weight": 0.35,
-        "desc": "综合当日涨跌幅（35%）、60日涨跌幅（40%）与年初至今涨跌幅（25%）的全市场分位数排名。",
-    },
-    {
         "key": "volume_price",
         "col": "量价活跃分",
-        "name": "量价活跃度",
-        "weight": 0.25,
-        "desc": "融合量比与换手率活跃度及涨跌方向确认：放量上涨显著加分、放量下跌严厉扣分，兼顾健康流动性。",
+        "name": "量能结构与资金承接",
+        "weight": 0.35,
+        "desc": "基于 Leippold et al. (2022, JFE) 与 Liu-Stambaugh-Yuan (2019, CH-4 PMO) 实证：以 PMO 低过热换手溢价（40%）、成交额流动性与量比结构（35%）及缩量止跌/温和放量承接（25%）为核心，量能权重居首。",
     },
     {
         "key": "valuation",
         "col": "估值性价比分",
         "name": "估值性价比",
-        "weight": 0.20,
-        "desc": "基于动态市盈率（PE）与市净率（PB）分位数逆序打分，剔除亏损负值与极端高估异常值干扰。",
+        "weight": 0.30,
+        "desc": "参照 Liu, Stambaugh & Yuan (2019, JFE) 中国 A 股实证，以动态市盈率倒数 E/P（65%）为主、市净率 PB（35%）为辅逆序打分，剔除亏损负值与极端泡沫值。",
     },
     {
         "key": "stability",
         "col": "波动稳健分",
         "name": "波动稳健度",
         "weight": 0.20,
-        "desc": "偏好日内振幅适中（约 2% 附近）且避免单日暴跌与中期深幅回撤的稳健标的。",
+        "desc": "依据 Ang et al. (2006, JF) 低波动率异象：以日内振幅适中度（70%）为主导，仅对极端闪崩风险适度预警（30%），不误杀正常回调标的。",
+    },
+    {
+        "key": "momentum",
+        "col": "趋势动量分",
+        "name": "价格结构与超跌反转",
+        "weight": 0.15,
+        "desc": "融合 A 股短期均值回归反转（55%，规避单日暴涨追高、给予温和超跌修复补偿）与中长期稳健趋势（45%），权重严格低于量能与估值，打破“涨了看涨、跌了看跌”。",
     },
 ]
 
@@ -182,55 +182,69 @@ def score_market_cross_section(snapshot_df: pd.DataFrame) -> pd.DataFrame:
             degraded_fields.append(label)
 
     # -----------------------------------------------------------------------
-    # 1) 趋势动量 (35%): daily return + 60D return + YTD return
-    # -----------------------------------------------------------------------
-    mom_daily = _pct_rank_score(pct, ascending=True) if has_pct else pd.Series(50.0, index=idx)
-    mom_60d = _pct_rank_score(ret60, ascending=True) if has_ret60 else pd.Series(50.0, index=idx)
-    mom_ytd = _pct_rank_score(ret_ytd, ascending=True) if has_ret_ytd else pd.Series(50.0, index=idx)
-    momentum_score = _weighted_blend(
-        [
-            (mom_daily, 0.35, has_pct),
-            (mom_60d, 0.40, has_ret60),
-            (mom_ytd, 0.25, has_ret_ytd),
-        ],
-        index=idx,
-    )
-
-    # -----------------------------------------------------------------------
-    # 2) 量价活跃度 (25%): volume ratio & turnover with directional confirmation
-    #    放量上涨加分、放量下跌扣分
+    # 1) 量能结构与资金承接 (35%, #1 weight — "量 > 价"):
+    #    Leippold, Wang & Zhou (2022, JFE) + LSY (2019, CH-4 PMO) + Llorente et al. (2002)
     # -----------------------------------------------------------------------
     vr_pos = vol_ratio.where(vol_ratio > 0.0) if has_vol_ratio else pd.Series(np.nan, index=idx)
     tr_pos = turnover.where(turnover > 0.0) if has_turnover else pd.Series(np.nan, index=idx)
+    amt_yuan, has_amt = _extract_numeric(df, ("成交额",))
+    amt_pos = amt_yuan.where(amt_yuan > 0.0) if has_amt else pd.Series(np.nan, index=idx)
     has_vr_pos = bool(vr_pos.notna().any())
     has_tr_pos = bool(tr_pos.notna().any())
+    has_amt_pos = bool(amt_pos.notna().any())
 
-    activity_pct = _weighted_blend(
+    # 1A) PMO Low-Overheating Turnover Premium (40%, Liu-Stambaugh-Yuan 2019 CH-4):
+    #     Lower speculative turnover scores higher (avoids penalizing low-turnover mega-cap blue chips!)
+    tr_pmo_score = _pct_rank_score(tr_pos, ascending=False) if has_tr_pos else pd.Series(50.0, index=idx, dtype=float)
+
+    # 1B) Liquidity Depth & Healthy Volume Ratio (35%, Leippold et al. 2022 JFE):
+    #     Higher yuan turnover depth + healthy volume ratio (~0.75-1.8) without extreme blow-off churn
+    amt_depth_score = _pct_rank_score(np.log1p(amt_pos), ascending=True) if has_amt_pos else pd.Series(50.0, index=idx, dtype=float)
+    if has_vr_pos:
+        vr_dist = (np.log1p(vr_pos) - math.log1p(1.15)).abs()
+        vr_mod_score = _pct_rank_score(vr_dist, ascending=False)
+    else:
+        vr_mod_score = pd.Series(50.0, index=idx, dtype=float)
+    liq_vol_score = _weighted_blend(
         [
-            (_pct_rank_score(vr_pos, ascending=True), 0.55, has_vr_pos),
-            (_pct_rank_score(tr_pos, ascending=True), 0.45, has_tr_pos),
+            (amt_depth_score, 0.55, has_amt_pos),
+            (vr_mod_score, 0.45, has_vr_pos),
         ],
         index=idx,
-        default_value=50.0,
     )
-    activity_strength = (activity_pct / 100.0).clip(0.0, 1.0)
-    healthy_liquidity = (100.0 - (activity_pct - 65.0).abs() * 1.15).clip(20.0, 100.0)
 
-    if has_pct and (has_vr_pos or has_tr_pos):
-        # Smooth directional sign in (-1, 1); high activity amplifies gains on up days & penalties on down days
-        dir_sign = pd.Series(np.tanh(pct.fillna(0.0).to_numpy(dtype=float) / 2.5), index=idx)
-        signed_vp = dir_sign * (0.35 + 0.65 * activity_strength)
-        vp_dir_score = _pct_rank_score(signed_vp, ascending=True)
-        volume_price_score = (0.80 * vp_dir_score + 0.20 * healthy_liquidity).clip(0.0, 100.0)
-    elif has_vr_pos or has_tr_pos:
-        volume_price_score = healthy_liquidity
-    elif has_pct:
-        volume_price_score = mom_daily
+    # 1C) Llorente et al. (2002) Volume-Conditioned Absorption (25%):
+    #     - Gentle high-volume up = accumulation (+)
+    #     - Low-volume pullback (vr < 0.85 on down days) = selling exhaustion (+) instead of punishing!
+    #     - Heavy-volume panic dump (vr > 1.5 on down days) = distribution warning (-)
+    if has_pct and has_vr_pos:
+        pct_arr = pct.fillna(0.0).to_numpy(dtype=float)
+        vr_arr = vr_pos.fillna(1.0).to_numpy(dtype=float)
+        up_signal = np.tanh(np.clip(pct_arr, 0.0, 8.0) / 3.0) * np.clip(vr_arr / 1.4, 0.35, 1.5)
+        shrunk_down = np.where((pct_arr < 0.0) & (vr_arr < 0.85), 0.45 * (0.85 - vr_arr), 0.0)
+        heavy_down = np.where(
+            (pct_arr < 0.0) & (vr_arr >= 0.85),
+            -np.tanh(np.abs(pct_arr) / 3.5) * np.clip((vr_arr - 0.75) / 1.2, 0.15, 1.6),
+            0.0,
+        )
+        vp_absorb_raw = pd.Series(up_signal + shrunk_down + heavy_down, index=idx, dtype=float)
+        vp_absorb_score = _pct_rank_score(vp_absorb_raw, ascending=True)
+    elif has_tr_pos:
+        vp_absorb_score = tr_pmo_score
     else:
-        volume_price_score = pd.Series(50.0, index=idx, dtype=float)
+        vp_absorb_score = pd.Series(50.0, index=idx, dtype=float)
+
+    volume_price_score = _weighted_blend(
+        [
+            (tr_pmo_score, 0.40, has_tr_pos),
+            (liq_vol_score, 0.35, has_amt_pos or has_vr_pos),
+            (vp_absorb_score, 0.25, has_pct and has_vr_pos),
+        ],
+        index=idx,
+    )
 
     # -----------------------------------------------------------------------
-    # 3) 估值性价比 (20%): PE & PB lower reasonable range -> higher score
+    # 2) 估值性价比 (30%): LSY (2019, JFE) E/P (65%) > PB (35%)
     # -----------------------------------------------------------------------
     pe_score = (
         _score_valuation_ratio(pe, upper_bound=300.0, neg_penalty=18.0, extreme_penalty=20.0)
@@ -244,17 +258,17 @@ def score_market_cross_section(snapshot_df: pd.DataFrame) -> pd.DataFrame:
     )
     valuation_score = _weighted_blend(
         [
-            (pe_score, 0.55, has_pe),
-            (pb_score, 0.45, has_pb),
+            (pe_score, 0.65, has_pe),
+            (pb_score, 0.35, has_pb),
         ],
         index=idx,
     )
 
     # -----------------------------------------------------------------------
-    # 4) 波动稳健度 (20%): moderate amplitude + crash avoidance
+    # 3) 波动稳健度 (20%): Ang et al. (2006) Low-Volatility Focus
+    #    70% amplitude moderation + 30% extreme crash-only guard (no penalty on mild dips)
     # -----------------------------------------------------------------------
     if has_amp:
-        # Target healthy daily amplitude around 2.0%; penalize suspended (0%) and extreme spikes
         amp_dist = (amp - 2.0).abs()
         amp_dist = amp_dist.where(amp > 0.0, 6.0)
         amp_score = _pct_rank_score(amp_dist, ascending=False)
@@ -262,14 +276,15 @@ def score_market_cross_section(snapshot_df: pd.DataFrame) -> pd.DataFrame:
         amp_score = pd.Series(50.0, index=idx, dtype=float)
 
     if has_pct:
-        daily_drop = (-pct.clip(upper=0.0)).fillna(0.0)
+        # Only penalize tail-crash plunges (daily drop > 4.5% or severe 60D drawdown > 35%)
+        tail_daily = ((-pct) - 4.5).clip(lower=0.0).fillna(0.0)
         if has_ret60:
-            med_drop = (-ret60.clip(upper=0.0)).fillna(0.0)
-            crash_severity = daily_drop + 0.15 * med_drop
+            tail_60d = ((-ret60) - 35.0).clip(lower=0.0).fillna(0.0)
+            tail_severity = tail_daily + 0.12 * tail_60d
         else:
-            crash_severity = daily_drop
+            tail_severity = tail_daily
         no_crash_score = pd.Series(
-            100.0 * np.exp(-crash_severity.to_numpy(dtype=float) / 4.5),
+            100.0 * np.exp(-tail_severity.to_numpy(dtype=float) / 4.0),
             index=idx,
             dtype=float,
         ).clip(0.0, 100.0)
@@ -278,20 +293,56 @@ def score_market_cross_section(snapshot_df: pd.DataFrame) -> pd.DataFrame:
 
     stability_score = _weighted_blend(
         [
-            (amp_score, 0.55, has_amp),
-            (no_crash_score, 0.45, has_pct),
+            (amp_score, 0.70, has_amp),
+            (no_crash_score, 0.30, has_pct),
         ],
         index=idx,
     )
 
     # -----------------------------------------------------------------------
-    # Composite 0-100 Score & Rating
+    # 4) 价格结构与超跌反转 (15%, strictly < volume 35% & valuation 30%):
+    #    Combines A-share short-term reversal (55%) + medium-term healthy trend (45%)
+    #    Eliminates naive "up -> bullish, down -> bearish" extrapolation!
+    # -----------------------------------------------------------------------
+    if has_pct:
+        # Short-term reversal / anti-chasing: mild pullbacks (-4% ~ +1%) score better than chasing +9% spikes
+        rev_daily_raw = -(pct - (-1.2)).abs()
+        # Avoid rewarding limit-down crashes (< -7%)
+        rev_daily_raw = rev_daily_raw.where(pct >= -7.0, rev_daily_raw - 6.0)
+        rev_daily_score = _pct_rank_score(rev_daily_raw, ascending=True)
+    else:
+        rev_daily_score = pd.Series(50.0, index=idx, dtype=float)
+
+    if has_ret60:
+        # Medium-term balance: gentle steady appreciation (+5% ~ +25%) or mild oversold (-15%) beats extreme bubbles (>+80%)
+        r60_balanced = -((ret60 - 8.0).abs().where(ret60 >= -30.0, (ret60 - 8.0).abs() + 12.0))
+        med_60_score = _pct_rank_score(r60_balanced, ascending=True)
+    else:
+        med_60_score = pd.Series(50.0, index=idx, dtype=float)
+
+    if has_ret_ytd:
+        ytd_balanced = -(ret_ytd - 12.0).abs()
+        ytd_score = _pct_rank_score(ytd_balanced, ascending=True)
+    else:
+        ytd_score = pd.Series(50.0, index=idx, dtype=float)
+
+    momentum_score = _weighted_blend(
+        [
+            (rev_daily_score, 0.55, has_pct),
+            (med_60_score, 0.30, has_ret60),
+            (ytd_score, 0.15, has_ret_ytd),
+        ],
+        index=idx,
+    )
+
+    # -----------------------------------------------------------------------
+    # Composite 0-100 Score & Rating (Volume 35% + Valuation 30% + Stability 20% + Price/Reversal 15%)
     # -----------------------------------------------------------------------
     composite = (
-        0.35 * momentum_score
-        + 0.25 * volume_price_score
-        + 0.20 * valuation_score
+        0.35 * volume_price_score
+        + 0.30 * valuation_score
         + 0.20 * stability_score
+        + 0.15 * momentum_score
     ).clip(0.0, 100.0)
 
     df["趋势动量分"] = momentum_score.round(1)

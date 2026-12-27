@@ -30,34 +30,34 @@ from technical import add_technical_indicators, calculate_risk_metrics
 
 FACTOR_SPECS: list[dict[str, Any]] = [
     {
-        "key": "trend_breakout",
-        "name": "趋势与突破",
-        "default_weight": 25.0,
-        "theory": "Jegadeesh & Titman (1993) 价格动量效应 + 均线多头排列与 20 日通道突破",
-    },
-    {
         "key": "volume_flow",
-        "name": "量价与资金流",
-        "default_weight": 25.0,
-        "theory": "MFI 资金流量指标 + OBV 能量潮斜率 + Llorente et al. (2002) 量价方向配合（可选融合主力资金流）",
-    },
-    {
-        "key": "anomaly_signal",
-        "name": "异动信号",
-        "default_weight": 20.0,
-        "theory": "复用 scanner 异动规则：近 5 日正向突破/MACD 金叉加分，放量长阴/破位死叉扣分",
-    },
-    {
-        "key": "timeseries_vol",
-        "name": "时间序列与波动率",
-        "default_weight": 15.0,
-        "theory": "Ang et al. (2006) 低波动率异象 + Peters (1994) Hurst 趋势持续性与 GARCH(1,1) 预测波动率",
+        "name": "量能与资金流",
+        "default_weight": 35.0,
+        "theory": "Leippold, Wang & Zhou (2022, JFE) + Liu, Stambaugh & Yuan (2019, JFE CH-4 PMO) + Lee & Swaminathan (2000, JF)：A 股流动性/量能结构预测力居首，重视温和放量吸筹、缩量回调抛压枯竭与 OBV/MFI 超卖修复，规避天量过热",
     },
     {
         "key": "risk_quality",
         "name": "风险收益质量",
+        "default_weight": 20.0,
+        "theory": "Sharpe (1966) 风险调整收益 + 回撤韧性与 95% VaR 尾部抗压能力，避免以单一涨跌替代质量评估",
+    },
+    {
+        "key": "timeseries_vol",
+        "name": "时间序列与波动率",
+        "default_weight": 20.0,
+        "theory": "Ang et al. (2006, JF) 低波动率异象 + GARCH(1,1) 波动收敛 + Peters (1994) Hurst 均值回归识别（超跌低 Hurst 具修复弹性）",
+    },
+    {
+        "key": "anomaly_signal",
+        "name": "量价异动信号",
         "default_weight": 15.0,
-        "theory": "Sharpe (1966) 风险调整超额收益 + 最大回撤控制与 95% VaR 尾部抗压能力",
+        "theory": "复用 scanner 异动规则并结合 Llorente et al. (2002, RFS) 量价动态关系：放量突破/金叉/地量企稳加分，仅对放量恐慌破位严厉扣分",
+    },
+    {
+        "key": "trend_breakout",
+        "name": "价格结构与反转",
+        "default_weight": 10.0,
+        "theory": "Jegadeesh (1990) & Liu et al. (2019) A 股短期反转效应（量 > 价）：奖励温和健康趋势与深跌通道下沿修复性价比，对短期暴涨追高适度衰减",
     },
 ]
 
@@ -112,7 +112,7 @@ def classify_total_score(score: float) -> dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
-# Factor 1: Trend & Breakout (25%) — Jegadeesh & Titman (1993) + MA / 20D High
+# Factor 1 (10%): Price Structure & Reversal — A-Share Non-Monotonic Price Signal
 # ---------------------------------------------------------------------------
 
 def _score_trend_breakout(df: pd.DataFrame) -> dict[str, Any]:
@@ -122,61 +122,83 @@ def _score_trend_breakout(df: pd.DataFrame) -> dict[str, Any]:
     n = len(df)
     last_close = float(close.iloc[-1])
 
-    # 1A) Multi-horizon momentum (20D & 60D)
-    ret_20d = float(last_close / close.iloc[-21] - 1.0) if n >= 21 and close.iloc[-21] > 0 else float(last_close / close.iloc[0] - 1.0)
+    # 1A) Non-monotonic A-share return profile:
+    #     - Mild healthy 20D trend (+2% ~ +15%) scores well
+    #     - Overheated short-term spikes (> +22%) decay to avoid chasing tops
+    #     - Oversold pullbacks (-8% ~ -25%) receive mean-reversion credit (Jegadeesh 1990 / LSY 2019)
+    ret_20d = (
+        float(last_close / close.iloc[-21] - 1.0)
+        if n >= 21 and close.iloc[-21] > 0
+        else float(last_close / close.iloc[0] - 1.0)
+    )
     ret_60d = float(last_close / close.iloc[-61] - 1.0) if n >= 61 and close.iloc[-61] > 0 else ret_20d
-    mom_score = 0.60 * _tanh_score(ret_20d, scale=0.12) + 0.40 * _tanh_score(ret_60d, scale=0.22)
 
-    # 1B) MA5 / MA20 / MA60 bullish alignment & MA20 slope
+    if ret_20d >= 0.0:
+        # Reward gentle gains up to +12%, then gradually temper chasing risk
+        r20_score = _clip_score(62.0 + 22.0 * math.tanh(ret_20d / 0.08) - max(0.0, ret_20d - 0.18) * 110.0)
+    elif ret_20d >= -0.22:
+        # Moderate pullback / oversold zone carries contrarian rebound potential in A-shares
+        oversold_rebound = 14.0 * math.sin(min(abs(ret_20d) / 0.22, 1.0) * math.pi)
+        r20_score = _clip_score(52.0 + oversold_rebound)
+    else:
+        # Deep structural crash (> -22% in 20D): cautious, but still floors above panic zero
+        r20_score = _clip_score(48.0 - (abs(ret_20d) - 0.22) * 75.0)
+
+    # 60D medium horizon: balanced healthy trend + oversold mean-reversion guard
+    if ret_60d >= 0.0:
+        r60_score = _clip_score(58.0 + 24.0 * math.tanh(ret_60d / 0.18) - max(0.0, ret_60d - 0.40) * 45.0)
+    else:
+        r60_score = _clip_score(55.0 - max(0.0, abs(ret_60d) - 0.15) * 45.0)
+
+    mom_rev_score = _clip_score(0.55 * r20_score + 0.45 * r60_score)
+
+    # 1B) MA deviation & structural balance (reward healthy alignment without extreme overextension)
     ma5 = float(df["ma5"].iloc[-1]) if pd.notna(df["ma5"].iloc[-1]) else last_close
     ma20 = float(df["ma20"].iloc[-1]) if pd.notna(df["ma20"].iloc[-1]) else last_close
     ma60 = float(df["ma60"].iloc[-1]) if pd.notna(df["ma60"].iloc[-1]) else ma20
 
-    align_pts = 0.0
-    if last_close > ma5:
-        align_pts += 22.0
-    if last_close > ma20:
-        align_pts += 24.0
-    if ma5 > ma20:
-        align_pts += 22.0
-    if ma20 > ma60:
-        align_pts += 22.0
-
-    if n >= 26 and pd.notna(df["ma20"].iloc[-6]) and float(df["ma20"].iloc[-6]) > 0:
-        ma20_slope = float(ma20 / float(df["ma20"].iloc[-6]) - 1.0)
+    bias_20 = (last_close / ma20 - 1.0) if ma20 > 0 else 0.0
+    if -0.10 <= bias_20 <= 0.06:
+        # Near MA20 or mild pullback below MA20 = strong entry/reversion zone
+        ma_score = _clip_score(72.0 - abs(bias_20 + 0.01) * 140.0)
+    elif bias_20 > 0.06:
+        # Extended far above MA20 -> mean-reversion pullback risk
+        ma_score = _clip_score(62.0 - (bias_20 - 0.06) * 160.0)
     else:
-        ma20_slope = 0.0
-    slope_bonus = 10.0 * math.tanh(ma20_slope / 0.025)
-    ma_score = _clip_score(align_pts + slope_bonus)
+        # Deeply oversold below MA20 (-10% ~ -20%) retains contrarian bounce floor
+        ma_score = _clip_score(58.0 - max(0.0, abs(bias_20) - 0.14) * 110.0)
 
-    # 1C) 20-day Donchian channel position & active breakout bonus
+    if ma20 > ma60:
+        ma_score = _clip_score(ma_score + 8.0)
+
+    # 1C) 20-day channel position: middle/lower value zones beat chasing top-edge spikes
     win = min(20, n)
     hi_20 = float(high.iloc[-win:].max())
     lo_20 = float(low.iloc[-win:].min())
-    prev_hi_20 = float(high.iloc[-win - 1 : -1].max()) if n > win else hi_20
     channel_pos = (last_close - lo_20) / (hi_20 - lo_20) if hi_20 > lo_20 else 0.5
     channel_pos = float(np.clip(channel_pos, 0.0, 1.0))
-    breakout_bonus = 10.0 if last_close >= prev_hi_20 else 0.0
-    channel_score = _clip_score(channel_pos * 90.0 + breakout_bonus)
+    # Peak comfort around 0.30-0.65 (lower-mid support to steady climb); slightly temper >0.92 overbought
+    channel_score = _clip_score(78.0 - abs(channel_pos - 0.45) * 48.0)
 
-    score = _clip_score(0.40 * mom_score + 0.35 * ma_score + 0.25 * channel_score)
+    score = _clip_score(0.45 * mom_rev_score + 0.35 * ma_score + 0.20 * channel_score)
 
-    if ma5 > ma20 > ma60 and last_close > ma5:
-        ma_desc = "均线呈多头排列"
-    elif ma5 < ma20 < ma60 and last_close < ma5:
-        ma_desc = "均线呈空头压制"
+    if ret_20d > 0.20:
+        pos_desc = "短期涨幅偏高需防追高回吐"
+    elif ret_20d < -0.08 and bias_20 < -0.03:
+        pos_desc = "处于超跌回调区具备均值回归修复弹性"
+    elif ma5 > ma20 > ma60:
+        pos_desc = "中期均线稳健多头"
     else:
-        ma_desc = "均线处于震荡交织"
+        pos_desc = "价格结构处于均衡震荡区"
 
-    breakout_desc = "突破前20日高点" if last_close >= prev_hi_20 else f"位于20日区间 {channel_pos * 100:.0f}% 分位"
-    reason = f"20日动量 {ret_20d * 100:+.1f}% / 60日 {ret_60d * 100:+.1f}%，{ma_desc}，{breakout_desc}"
+    reason = f"20日 {ret_20d * 100:+.1f}% / 60日 {ret_60d * 100:+.1f}%，MA20 乖离 {bias_20 * 100:+.1f}%，{pos_desc}"
 
     return {
         "score": round(score, 2),
         "metrics": {
-            "20日涨幅": f"{ret_20d * 100:+.2f}%",
-            "60日涨幅": f"{ret_60d * 100:+.2f}%",
-            "20日通道分位": f"{channel_pos * 100:.1f}%",
+            "20日涨跌": f"{ret_20d * 100:+.2f}%",
+            "60日涨跌": f"{ret_60d * 100:+.2f}%",
+            "MA20乖离": f"{bias_20 * 100:+.1f}%",
         },
         "reason": reason,
     }
@@ -254,13 +276,18 @@ def _score_volume_flow(df: pd.DataFrame, code: str) -> dict[str, Any]:
         mfr = pos_sum / neg_sum
         mfi = 100.0 - 100.0 / (1.0 + mfr)
 
-    # Mildly temper extreme overbought MFI > 85 while rewarding 55-82 accumulation
-    if mfi <= 82.0:
-        mfi_score = _clip_score(10.0 + (mfi / 82.0) * 82.0)
+    # 2A) Money Flow Index (MFI-14) with contrarian oversold-rebound & overbought tempering
+    #     - MFI < 28 indicates selling exhaustion (oversold rebound opportunity in A-shares)
+    #     - MFI 45-78 indicates healthy institutional accumulation
+    #     - MFI > 82 signals overheated crowding -> temper score
+    if mfi < 28.0:
+        mfi_score = _clip_score(68.0 + (28.0 - mfi) * 0.65)
+    elif mfi <= 78.0:
+        mfi_score = _clip_score(52.0 + ((mfi - 28.0) / 50.0) * 34.0)
     else:
-        mfi_score = _clip_score(92.0 - (mfi - 82.0) * 0.7)
+        mfi_score = _clip_score(86.0 - (mfi - 78.0) * 1.45)
 
-    # 2B) OBV 20-day normalized slope
+    # 2B) OBV accumulation + volume-price divergence bonus
     direction = np.sign(close.diff().fillna(0.0))
     obv = (direction * volume).cumsum()
     obv_win = min(20, max(5, n - 1))
@@ -268,22 +295,51 @@ def _score_volume_flow(df: pd.DataFrame, code: str) -> dict[str, Any]:
     avg_vol = float(vol_ma20_series.iloc[-1]) if pd.notna(vol_ma20_series.iloc[-1]) else float(volume.mean())
     obv_delta = float(obv.iloc[-1] - obv.iloc[-obv_win])
     obv_slope_norm = obv_delta / (obv_win * avg_vol) if avg_vol > 0 else 0.0
-    obv_score = _tanh_score(obv_slope_norm, scale=0.25)
+    obv_score = _tanh_score(obv_slope_norm, scale=0.28)
 
-    # 2C) Recent 5-day volume-price directional impulse (放量上涨加分、放量下跌扣分)
+    # 2C) PMO Abnormal Volume Structure (Liu-Stambaugh-Yuan CH-4 & Lee-Swaminathan MLC)
+    #     Compare 20D avg volume vs 120D avg volume: low/moderate abnormal turnover beats speculative churn
+    long_win = min(120, n)
+    vol_ma_long = float(volume.iloc[-long_win:].mean()) if long_win > 0 else avg_vol
+    abn_vol_ratio = (avg_vol / vol_ma_long) if vol_ma_long > 0 else 1.0
+    if 0.65 <= abn_vol_ratio <= 1.35:
+        pmo_vol_score = _clip_score(84.0 - abs(abn_vol_ratio - 0.95) * 30.0)
+    elif abn_vol_ratio < 0.65:
+        # Shrunken-volume consolidation / selling exhaustion (地量企稳)
+        pmo_vol_score = _clip_score(78.0 - (0.65 - abn_vol_ratio) * 35.0)
+    else:
+        # Overheated speculative turnover spike (>1.35x long-term volume) penalized per LSY PMO
+        pmo_vol_score = _clip_score(72.0 - (abn_vol_ratio - 1.35) * 32.0)
+
+    # 2D) Llorente et al. (2002) Volume-Conditioned Direction (量 > 价):
+    #     - Gentle high-volume up = accumulation (+)
+    #     - Low-volume pullback (vr < 0.85 on down days) = non-informational selling exhaustion (+)
+    #     - High-volume panic dump (vr > 1.4 on down days) = informed distribution (-)
     recent_k = min(5, n)
     vol_ratio_series = (volume / vol_ma20_series.replace(0, np.nan)).fillna(1.0).clip(0.2, 3.5)
-    signed_impulses: list[float] = []
+    vp_signals: list[float] = []
     for i in range(n - recent_k, n):
         vr = float(vol_ratio_series.iloc[i])
         pc = float(pct_chg.iloc[i])
-        mag = min(abs(pc) / 2.0, 2.2)
-        signed_impulses.append(math.copysign(vr * mag, pc) if abs(pc) > 1e-6 else 0.0)
-    avg_impulse = float(np.mean(signed_impulses)) if signed_impulses else 0.0
-    latest_vol_ratio = float(vol_ratio_series.iloc[-1])
-    vp_score = _tanh_score(avg_impulse, scale=1.25)
+        if pc > 0.15:
+            # Healthy volume up (capped to avoid chasing blow-off spikes)
+            vp_signals.append(min(vr, 2.0) * min(pc / 2.5, 1.4))
+        elif pc < -0.15:
+            if vr < 0.85:
+                # Shrunken-volume pullback: low selling pressure -> slight positive reversal credit
+                vp_signals.append(0.35 * (0.85 - vr))
+            else:
+                # Heavy-volume decline -> negative signal scaled by excess volume
+                vp_signals.append(-(vr - 0.75) * min(abs(pc) / 2.5, 1.6))
+        else:
+            vp_signals.append(0.15 if vr < 0.9 else 0.0)
 
-    ohlcv_score = _clip_score(0.35 * mfi_score + 0.35 * obv_score + 0.30 * vp_score)
+    avg_vp_sig = float(np.mean(vp_signals)) if vp_signals else 0.0
+    latest_vol_ratio = float(vol_ratio_series.iloc[-1])
+    vp_score = _tanh_score(avg_vp_sig, scale=1.1, center=54.0, span=40.0)
+
+    # Volume structure (PMO + Llorente VP) dominates over price-linked MFI/OBV
+    ohlcv_score = _clip_score(0.35 * pmo_vol_score + 0.30 * vp_score + 0.20 * obv_score + 0.15 * mfi_score)
 
     # Optional blend with live AkShare individual fund flow when Eastmoney is responsive
     main_inflow_5d, flow_src = _fetch_individual_fund_flow_optional(code)
@@ -294,25 +350,28 @@ def _score_volume_flow(df: pd.DataFrame, code: str) -> dict[str, Any]:
         flow_extra = f"，5日主力净流入均值 {main_inflow_5d:+.1f}%"
     else:
         score = ohlcv_score
-        source_note = "日线量价代理 (MFI+OBV)"
+        source_note = "量能结构代理 (PMO异常量比+OBV+MFI)"
         flow_extra = ""
 
-    if avg_impulse > 0.35:
-        vp_desc = "近期呈放量上涨配合"
-    elif avg_impulse < -0.35:
-        vp_desc = "近期出现放量下跌抛压"
+    if abn_vol_ratio > 1.6:
+        vp_desc = "近期换手/量能偏热需防筹码派发"
+    elif avg_vp_sig > 0.30:
+        vp_desc = "近期呈温和放量吸筹或缩量止跌特征"
+    elif avg_vp_sig < -0.35:
+        vp_desc = "近期出现放量抛压"
     else:
-        vp_desc = "近期量价配合中性"
+        vp_desc = "量能结构整体温和均衡"
 
     reason = (
-        f"MFI(14)={mfi:.1f}，OBV 20日斜率 {obv_slope_norm:+.2f}，"
-        f"最新量比 {latest_vol_ratio:.2f}x，{vp_desc}{flow_extra}"
+        f"异常量比(20/120日)={abn_vol_ratio:.2f}x，最新量比 {latest_vol_ratio:.2f}x，"
+        f"MFI(14)={mfi:.1f}，OBV 斜率 {obv_slope_norm:+.2f}，{vp_desc}{flow_extra}"
     )
 
     metrics = {
+        "异常量比(20/120日)": f"{abn_vol_ratio:.2f}x",
+        "最新量比": f"{latest_vol_ratio:.2f}x",
         "MFI(14)": f"{mfi:.1f}",
         "OBV斜率": f"{obv_slope_norm:+.2f}",
-        "最新量比": f"{latest_vol_ratio:.2f}x",
         "资金流口径": source_note,
     }
     if math.isfinite(main_inflow_5d):
@@ -458,13 +517,16 @@ def _score_timeseries_vol(df: pd.DataFrame) -> dict[str, Any]:
         vol_score = _clip_score(94.0 - max(0.0, realized_ann - 14.0) * 1.65)
         vol_desc = f"实现年化波动 {realized_ann:.1f}%"
 
-    # 4B) Directional Hurst persistence (bullish when persistent uptrend; bearish when persistent downtrend)
+    # 4B) Regime-aware Hurst score (Peters 1994):
+    #     - Hurst > 0.50 (persistent): supports healthy uptrend, cautious on persistent plunge
+    #     - Hurst < 0.50 (mean-reverting): oversold pullback -> positive rebound expectation,
+    #       overextended rally -> pullback caution (breaks naive "down means stay down" bias!)
     if math.isfinite(hurst_val):
-        trend_dir = math.tanh(ret_20d / 0.06)
+        trend_dir = math.tanh(ret_20d / 0.08)
         hurst_signal = (hurst_val - 0.50) * 2.0 * trend_dir
-        hurst_score = _tanh_score(hurst_signal, scale=0.22, center=52.0, span=42.0)
+        hurst_score = _tanh_score(hurst_signal, scale=0.26, center=54.0, span=34.0)
     else:
-        hurst_score = 50.0
+        hurst_score = 52.0
 
     # 4C) Tail risk penalty from Skewness & Excess Kurtosis
     skew = float(dist["skewness"])

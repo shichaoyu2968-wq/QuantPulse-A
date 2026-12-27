@@ -49,6 +49,7 @@ MENU_POOL_MONITOR = "🔍 股票池异动监测"
 MENU_TIMESERIES_LAB = "📊 时间序列实验室"
 MENU_OPTIONS_SENTIMENT = "🎯 期权定价与情绪研判"
 MENU_INDUSTRY_PANORAMA = "🏭 全市场行业全景"
+MENU_SHORT_TERM = "🔥 短期机会"
 
 MENU_ITEMS = [
     MENU_STOCK_PROFILE,
@@ -58,6 +59,7 @@ MENU_ITEMS = [
     MENU_TIMESERIES_LAB,
     MENU_OPTIONS_SENTIMENT,
     MENU_INDUSTRY_PANORAMA,
+    MENU_SHORT_TERM,
 ]
 
 RANGE_OPTIONS: dict[str, int] = {
@@ -94,7 +96,7 @@ PAGE_META = {
     },
     MENU_SCORING_MODEL: {
         "code": "MOD-05 · MULTI-FACTOR SCORING",
-        "subtitle": "融合动量突破、量价资金流、异动信号、时间序列波动与风险收益质量的 5 维度 0–100 分多空定量评价体系。",
+        "subtitle": "以「量能 > 价格」为核心，融合量能资金流(35%)、风险收益(20%)、时序波动(20%)、量价异动(15%)与价格反转(10%)的 5 维度定量评价体系。",
         "cards": [],
     },
     MENU_POOL_MONITOR: {
@@ -115,6 +117,11 @@ PAGE_META = {
     MENU_INDUSTRY_PANORAMA: {
         "code": "MOD-06 · INDUSTRY PANORAMA",
         "subtitle": "全 A 股 30 大类行业 100% 全覆盖，基于全市场截面数据极速向量化评分、板块排序与成分股明细钻取。",
+        "cards": [],
+    },
+    MENU_SHORT_TERM: {
+        "code": "MOD-07 · SHORT-TERM BREAKOUT",
+        "subtitle": "每日自动筛选具备 1–2 日启动潜力的 K 线量价形态（长期横盘蓄势 + 放量突破 + 缩量回踩不破位 / 刚放量首突），采用独立启动信号评分排序。",
         "cards": [],
     },
 }
@@ -784,7 +791,7 @@ def render_sidebar() -> str:
             <div>WATCHLIST · 当前自选 <span style="color:#38BDF8;font-weight:700;">{wl_count}</span> 只</div>
             <div>INDEX · 全A股代码表 (24h)</div>
             <div>SNAPSHOT · 自选快照 (按需 5m)</div>
-            <div>BUILD · v1.4 Industry Panorama</div>
+            <div>BUILD · v1.5 Short-Term Breakout</div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -4266,7 +4273,7 @@ def render_industry_panorama_page() -> None:
                 #{int(sec_info['排名'])} {html.escape(selected_industry)} · 综合分 {float(sec_info['行业综合评分']):.1f}（{html.escape(str(sec_info['行业评级']))}）
             </span>
             <span class="qp-quote-meta">
-                共 {int(sec_info['成分股数量'])} 只成分股 ｜ 趋势动量 {float(sec_info['动量均分']):.1f} ｜ 量价活跃 {float(sec_info['量价均分']):.1f} ｜ 估值性价比 {float(sec_info['估值均分']):.1f} ｜ 波动稳健 {float(sec_info['稳健均分']):.1f}
+                共 {int(sec_info['成分股数量'])} 只成分股 ｜ 量能承接 {float(sec_info['量价均分']):.1f} ｜ 估值性价比 {float(sec_info['估值均分']):.1f} ｜ 波动稳健 {float(sec_info['稳健均分']):.1f} ｜ 价格反转 {float(sec_info['动量均分']):.1f}
             </span>
         </div>
         """,
@@ -4432,6 +4439,535 @@ def render_industry_panorama_page() -> None:
         )
 
 
+def build_short_term_kline_figure(
+    kline_df: pd.DataFrame,
+    hit_row: dict[str, Any],
+) -> go.Figure:
+    """Build 90-day interactive Plotly Candlestick + Volume chart with box ceiling & breakout marker."""
+    df_plot = kline_df.tail(90).reset_index(drop=True).copy()
+    dates = pd.to_datetime(df_plot["date"]).dt.strftime("%Y-%m-%d").tolist()
+    close_s = pd.to_numeric(df_plot["close"], errors="coerce")
+    open_s = pd.to_numeric(df_plot["open"], errors="coerce")
+    high_s = pd.to_numeric(df_plot["high"], errors="coerce")
+    low_s = pd.to_numeric(df_plot["low"], errors="coerce")
+    vol_s = pd.to_numeric(df_plot["volume"], errors="coerce").fillna(0.0)
+
+    ma5 = close_s.rolling(5, min_periods=5).mean()
+    ma10 = close_s.rolling(10, min_periods=10).mean()
+    ma20 = close_s.rolling(20, min_periods=15).mean()
+    ma60 = close_s.rolling(60, min_periods=35).mean()
+
+    box_high = float(hit_row["box_high"])
+    box_low = float(hit_row["box_low"])
+    box_start_date = str(hit_row.get("box_start_date", ""))
+    box_end_date = str(hit_row.get("box_end_date", ""))
+    breakout_date = str(hit_row.get("breakout_date", ""))
+    breakout_vol_ratio = float(hit_row.get("breakout_vol_ratio", 1.5))
+
+    is_up = close_s >= open_s
+    vol_colors = []
+    for dt_str, up in zip(dates, is_up):
+        if dt_str == breakout_date:
+            vol_colors.append("rgba(245, 158, 11, 0.95)")  # Highlight breakout volume bar in amber gold
+        elif up:
+            vol_colors.append("rgba(239, 68, 68, 0.72)")
+        else:
+            vol_colors.append("rgba(16, 185, 129, 0.72)")
+
+    display_title = f"{hit_row['名称']} ({hit_row['代码']}) · {hit_row['形态标签']}（启动评分 {float(hit_row['启动信号评分']):.1f} 分）"
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.06,
+        row_heights=[0.72, 0.28],
+        subplot_titles=(f"{display_title} — 近 90 日量价形态验证", "成交量 (手) · 金色柱=放量突破日"),
+    )
+
+    # Row 1: Candlestick
+    fig.add_trace(
+        go.Candlestick(
+            x=dates,
+            open=open_s,
+            high=high_s,
+            low=low_s,
+            close=close_s,
+            name="日K线",
+            increasing_line_color="#EF4444",
+            increasing_fillcolor="rgba(239, 68, 68, 0.88)",
+            decreasing_line_color="#10B981",
+            decreasing_fillcolor="rgba(16, 185, 129, 0.88)",
+            whiskerwidth=0.4,
+        ),
+        row=1,
+        col=1,
+    )
+
+    for series, label, color, width in (
+        (ma5, "MA5", "#F59E0B", 1.25),
+        (ma10, "MA10", "#EC4899", 1.35),
+        (ma20, "MA20", "#38BDF8", 1.5),
+        (ma60, "MA60", "#A855F7", 1.5),
+    ):
+        fig.add_trace(
+            go.Scatter(
+                x=dates,
+                y=series,
+                mode="lines",
+                name=label,
+                line={"color": color, "width": width},
+                hovertemplate=f"{label}: %{{y:.2f}}<extra></extra>",
+            ),
+            row=1,
+            col=1,
+        )
+
+    # Shaded consolidation box background when dates fall within plotted window
+    if box_start_date in dates and box_end_date in dates:
+        fig.add_shape(
+            type="rect",
+            x0=box_start_date,
+            x1=box_end_date,
+            y0=box_low,
+            y1=box_high,
+            fillcolor="rgba(56, 189, 248, 0.08)",
+            line={"color": "rgba(56, 189, 248, 0.35)", "width": 1, "dash": "dot"},
+            row=1,
+            col=1,
+        )
+
+    # Horizontal dashed support line at box ceiling (横盘箱体上沿支撑位)
+    fig.add_hline(
+        y=box_high,
+        line_width=1.8,
+        line_dash="dash",
+        line_color="#F59E0B",
+        annotation_text=f"横盘箱体上沿支撑位 ¥{box_high:.2f}",
+        annotation_position="top left",
+        annotation_font={"color": "#FDE68A", "size": 12},
+        annotation_bgcolor="rgba(15, 23, 42, 0.85)",
+        row=1,
+        col=1,
+    )
+
+    # Prominent marker + callout on the exact volume breakout day (放量突破日)
+    if breakout_date in dates:
+        b_idx = dates.index(breakout_date)
+        b_low = float(low_s.iloc[b_idx])
+        b_high = float(high_s.iloc[b_idx])
+        price_span = max(float(high_s.max() - low_s.min()), 0.1)
+        marker_y = b_low - price_span * 0.045
+
+        fig.add_trace(
+            go.Scatter(
+                x=[breakout_date],
+                y=[marker_y],
+                mode="markers+text",
+                name="放量突破日",
+                marker={
+                    "symbol": "triangle-up",
+                    "size": 13,
+                    "color": "#F59E0B",
+                    "line": {"color": "#FEF3C7", "width": 1.4},
+                },
+                text=[f"🚀 突破 {breakout_vol_ratio:.1f}x量"],
+                textposition="bottom center",
+                textfont={"size": 11, "color": "#FDE68A"},
+                hovertemplate=(
+                    f"<b>放量突破日 {breakout_date}</b><br>"
+                    f"突破收盘: ¥{float(hit_row['breakout_close']):.2f}<br>"
+                    f"放量倍数: {breakout_vol_ratio:.2f}x 20日均量<extra></extra>"
+                ),
+            ),
+            row=1,
+            col=1,
+        )
+        fig.add_vline(
+            x=breakout_date,
+            line_width=1.2,
+            line_dash="dot",
+            line_color="rgba(245, 158, 11, 0.55)",
+            row=1,
+            col=1,
+        )
+        fig.add_vline(
+            x=breakout_date,
+            line_width=1.2,
+            line_dash="dot",
+            line_color="rgba(245, 158, 11, 0.55)",
+            row=2,
+            col=1,
+        )
+        _ = b_high  # reserved for future range checks
+
+    # Row 2: Volume bars
+    fig.add_trace(
+        go.Bar(
+            x=dates,
+            y=vol_s,
+            name="成交量(手)",
+            marker_color=vol_colors,
+            hovertemplate="成交量: %{y:,.0f} 手<extra></extra>",
+            showlegend=False,
+        ),
+        row=2,
+        col=1,
+    )
+
+    fig.update_layout(
+        height=560,
+        margin={"l": 16, "r": 16, "t": 48, "b": 18},
+        paper_bgcolor="rgba(15, 23, 42, 0.55)",
+        plot_bgcolor="rgba(11, 17, 30, 0.88)",
+        font={"color": "#CBD5E1", "size": 12},
+        hovermode="x unified",
+        hoverlabel={
+            "bgcolor": "rgba(15, 23, 42, 0.96)",
+            "bordercolor": "rgba(56, 189, 248, 0.45)",
+            "font": {"color": "#F8FAFC", "size": 12},
+        },
+        legend={
+            "orientation": "h",
+            "yanchor": "bottom",
+            "y": 1.02,
+            "xanchor": "right",
+            "x": 1.0,
+            "bgcolor": "rgba(0,0,0,0)",
+            "font": {"size": 11, "color": "#CBD5E1"},
+        },
+        xaxis_rangeslider_visible=False,
+    )
+
+    for annotation in fig.layout.annotations:
+        if annotation.text and ("量价形态验证" in annotation.text or "成交量" in annotation.text):
+            annotation.font.color = "#94A3B8"
+            annotation.font.size = 12
+            annotation.x = 0.01
+            annotation.xanchor = "left"
+
+    for r_idx in (1, 2):
+        fig.update_xaxes(
+            type="category",
+            nticks=10,
+            showgrid=True,
+            gridcolor="rgba(148, 163, 184, 0.08)",
+            linecolor="rgba(148, 163, 184, 0.20)",
+            tickfont={"color": "#94A3B8", "size": 11},
+            row=r_idx,
+            col=1,
+        )
+        fig.update_yaxes(
+            showgrid=True,
+            gridcolor="rgba(148, 163, 184, 0.10)",
+            linecolor="rgba(148, 163, 184, 0.20)",
+            tickfont={"color": "#94A3B8", "size": 11},
+            row=r_idx,
+            col=1,
+        )
+
+    fig.update_yaxes(title_text="价格 (元)", title_font={"size": 11, "color": "#64748B"}, row=1, col=1)
+    fig.update_yaxes(title_text="手", title_font={"size": 11, "color": "#64748B"}, row=2, col=1)
+    return fig
+
+
+def render_short_term_page() -> None:
+    """Module 8: Independent short-term (1-2 day) K-line breakout & pullback opportunity scanner."""
+    render_page_header(MENU_SHORT_TERM, status_tag="SHORT-TERM · K-LINE PATTERN ENGINE")
+
+    from short_term_engine import (
+        PATTERN_BREAKOUT,
+        PATTERN_PULLBACK,
+        STARTUP_SCORE_SPECS,
+        clear_short_term_cache,
+        scan_short_term_opportunities,
+    )
+
+    # Top controls: pattern filter + rescan button
+    ctrl1, ctrl2 = st.columns([3.6, 1.4])
+    with ctrl1:
+        pattern_filter = st.radio(
+            "形态类型筛选",
+            options=["全部", PATTERN_PULLBACK, PATTERN_BREAKOUT],
+            horizontal=True,
+            key="qp_st_pattern_filter",
+        )
+    with ctrl2:
+        st.markdown("<div style='height: 1.55rem;'></div>", unsafe_allow_html=True)
+        if st.button("🔄 重新扫描今日机会", use_container_width=True, key="qp_st_rescan_btn"):
+            clear_short_term_cache()
+            get_market_snapshot.clear()
+            st.rerun()
+
+    # Collapsible parameter tuning & independent scoring methodology panel
+    with st.expander("⚙️ 扫描参数微调与独立「启动信号评分」体系说明", expanded=False):
+        p1, p2, p3, p4 = st.columns([1.2, 1.2, 1.2, 1.0])
+        with p1:
+            min_box_days = st.slider(
+                "最小横盘蓄势天数 (日)",
+                min_value=15,
+                max_value=45,
+                value=20,
+                step=5,
+                key="qp_st_min_box_days",
+            )
+        with p2:
+            vol_mult = st.slider(
+                "突破日放量倍数阈值 (×20日均量)",
+                min_value=1.2,
+                max_value=2.5,
+                value=1.5,
+                step=0.1,
+                key="qp_st_vol_mult",
+            )
+        with p3:
+            max_candidates = st.slider(
+                "粗筛进入形态扫描的候选股数",
+                min_value=180,
+                max_value=300,
+                value=260,
+                step=20,
+                key="qp_st_max_candidates",
+            )
+        with p4:
+            st.markdown("<div style='height: 1.65rem;'></div>", unsafe_allow_html=True)
+            exclude_bse = st.checkbox("排除北交所标的", value=True, key="qp_st_exclude_bse")
+
+        spec_df = pd.DataFrame(
+            [
+                {
+                    "评分维度（独立体系）": s["name"],
+                    "满分": f"{s['max_pts']} 分",
+                    "量价形态评估逻辑": s["desc"],
+                }
+                for s in STARTUP_SCORE_SPECS
+            ]
+        )
+        st.dataframe(spec_df, use_container_width=True, hide_index=True)
+
+    # Execute daily-cached 2-stage scan with live progress bar (instant on cache hit!)
+    progress_slot = st.empty()
+    status_slot = st.empty()
+
+    def _progress_cb(done: int, total: int, cur_code: str) -> None:
+        if total <= 0:
+            return
+        pct_ratio = min(1.0, done / total)
+        if done == 1 or done % 8 == 0 or done == total:
+            progress_slot.progress(pct_ratio)
+            status_slot.caption(f"正在并发扫描近 90 日 K 线形态：{done} / {total} 只（当前：{cur_code}）...")
+
+    try:
+        scan_res = scan_short_term_opportunities(
+            min_box_days=min_box_days,
+            vol_mult_threshold=vol_mult,
+            max_candidates=max_candidates,
+            exclude_bse=exclude_bse,
+            on_progress=_progress_cb,
+        )
+    except Exception as exc:
+        progress_slot.empty()
+        status_slot.empty()
+        st.error(f"短期机会扫描失败：{exc}")
+        return
+    finally:
+        progress_slot.empty()
+        status_slot.empty()
+
+    results_df: pd.DataFrame = scan_res["results_df"]
+    kline_map: dict[str, pd.DataFrame] = scan_res["kline_map"]
+    meta: dict[str, Any] = scan_res["meta"]
+
+    # Overview banner + 4 KPI cards
+    st.markdown(
+        f"""
+        <div class="qp-quote-banner">
+            <span class="qp-quote-title">
+                🔥 今日短期启动机会扫描（{html.escape(str(meta.get('scan_date', '--')))} · 命中 {meta['matched_total']} 只高潜力标的）
+            </span>
+            <span class="qp-quote-meta">
+                全市场 {meta['total_market']:,} 只 → 极速粗筛 {meta['coarse_candidates']} 只 → 90日形态校验 {meta['scanned_ok']} 只 ｜ 当日内存缓存秒开
+            </span>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    k1, k2, k3, k4 = st.columns(4)
+    with k1:
+        st.metric("今日扫描日期", str(meta.get("scan_date", "--")), delta=f"候选池 {meta['coarse_candidates']} 只", delta_color="off")
+    with k2:
+        st.metric("命中高潜力标的", f"{meta['matched_total']} 只", delta="独立启动信号评分排序", delta_color="off")
+    with k3:
+        st.metric("🔥 突破回踩企稳", f"{meta['pullback_count']} 只", delta="横盘放量突破 + 缩量回踩", delta_color="off")
+    with k4:
+        st.metric("🚀 横盘放量首突", f"{meta['breakout_count']} 只", delta="近 1–2 日刚刚放量启动", delta_color="off")
+
+    if results_df.empty:
+        st.info("在当前严格参数下暂未筛选出满足全部形态条件的标的，可在上方参数折叠区适当调低「最小横盘天数」或「放量倍数阈值」后重试。")
+        st.caption("⚠️ 风险提示：形态信号基于历史量价规律量化筛选，仅供短线研究参考，不构成投资建议。")
+        return
+
+    # Filter by selected pattern type
+    if pattern_filter == "全部":
+        filtered_df = results_df.copy()
+    else:
+        filtered_df = results_df.loc[results_df["形态类型"] == pattern_filter].copy().reset_index(drop=True)
+        filtered_df["排名"] = range(1, len(filtered_df) + 1)
+
+    if filtered_df.empty:
+        st.info(f"当前「{pattern_filter}」形态暂无命中标的，可切换至「全部」查看另一类启动形态。")
+        st.caption("⚠️ 风险提示：形态信号基于历史量价规律量化筛选，仅供短线研究参考，不构成投资建议。")
+        return
+
+    # =========================================================================
+    # Core Opportunity Leaderboard Table
+    # =========================================================================
+    st.markdown(
+        f'<div class="qp-section-title">🏆 今日短期机会排行榜（{html.escape(pattern_filter)} · 共 {len(filtered_df)} 只 · 按启动信号评分降序）</div>',
+        unsafe_allow_html=True,
+    )
+    st.caption("提示：可直接点击排行榜任意一行，下方 K 线形态验证图与快捷操作按钮将自动联动切换。")
+
+    board_display = filtered_df[
+        [
+            "排名",
+            "代码",
+            "名称",
+            "所属行业",
+            "最新价",
+            "涨跌幅",
+            "形态标签",
+            "启动信号评分",
+            "触发详情",
+        ]
+    ].rename(
+        columns={
+            "形态标签": "形态类型标签",
+            "触发详情": "触发详情说明",
+        }
+    )
+
+    styled_board = (
+        board_display.style.map(_style_cn_pct_cell, subset=["涨跌幅"])
+        .format({"最新价": "¥{:.2f}", "涨跌幅": "{:+.2f}%"}, na_rep="--")
+    )
+
+    table_evt = st.dataframe(
+        styled_board,
+        use_container_width=True,
+        hide_index=True,
+        height=440,
+        column_config={
+            "排名": st.column_config.NumberColumn("排名", format="#%d", width="small"),
+            "代码": st.column_config.TextColumn("代码", width="small"),
+            "名称": st.column_config.TextColumn("名称", width="small"),
+            "所属行业": st.column_config.TextColumn("所属行业", width="small"),
+            "形态类型标签": st.column_config.TextColumn("形态类型标签", width="medium"),
+            "启动信号评分": st.column_config.ProgressColumn(
+                "启动信号评分",
+                min_value=0.0,
+                max_value=100.0,
+                format="%.1f 分",
+            ),
+            "触发详情说明": st.column_config.TextColumn("触发详情说明", width="large"),
+        },
+        on_select="rerun",
+        selection_mode="single-row",
+        key=f"qp_st_board_table_{pattern_filter}",
+    )
+
+    clicked_rows = []
+    if table_evt is not None and hasattr(table_evt, "selection"):
+        clicked_rows = list(table_evt.selection.get("rows", []))
+
+    # =========================================================================
+    # One-Click K-Line Pattern Verification Area
+    # =========================================================================
+    st.markdown('<div class="qp-section-title">🔎 一键 K 线形态验证区（自动标注箱体上沿支撑位与放量突破日）</div>', unsafe_allow_html=True)
+
+    pick_options = [
+        f"#{int(r['排名'])} {r['代码']} - {r['名称']} ｜ {r['形态标签']} ｜ {float(r['启动信号评分']):.1f}分"
+        for _, r in filtered_df.iterrows()
+    ]
+    default_idx = clicked_rows[0] if (clicked_rows and 0 <= clicked_rows[0] < len(pick_options)) else 0
+
+    sel_col, btn_wl_col, btn_kline_col, btn_score_col = st.columns([2.6, 1.05, 1.15, 1.15])
+    with sel_col:
+        chosen_opt = st.selectbox(
+            "选择要验证 K 线形态的标的（默认排名第 1，或点击上方表格行联动）",
+            options=pick_options,
+            index=default_idx,
+            key=f"qp_st_verify_pick_{pattern_filter}_{default_idx}",
+        )
+    chosen_idx = pick_options.index(chosen_opt) if chosen_opt in pick_options else 0
+    hit_row = filtered_df.iloc[chosen_idx].to_dict()
+    verify_code = str(hit_row["代码"])
+
+    in_wl = verify_code in st.session_state.watchlist
+    with btn_wl_col:
+        st.markdown("<div style='height: 1.72rem;'></div>", unsafe_allow_html=True)
+        if st.button("✅ 移出自选" if in_wl else "⭐ 加入自选", use_container_width=True, key=f"qp_st_wl_{verify_code}"):
+            if in_wl:
+                _set_watchlist([c for c in st.session_state.watchlist if c != verify_code])
+                st.toast(f"已将 {verify_code} 移出自选池")
+            else:
+                _set_watchlist([*st.session_state.watchlist, verify_code])
+                st.toast(f"已将 {verify_code} 加入自选池并持久化保存")
+            st.rerun()
+    with btn_kline_col:
+        st.markdown("<div style='height: 1.72rem;'></div>", unsafe_allow_html=True)
+        st.button(
+            "📊 个股深度分析",
+            use_container_width=True,
+            key=f"qp_st_jump_kline_{verify_code}",
+            on_click=_jump_to_stock_detail,
+            args=(verify_code,),
+        )
+    with btn_score_col:
+        st.markdown("<div style='height: 1.72rem;'></div>", unsafe_allow_html=True)
+        st.button(
+            "🏆 5维度评分",
+            use_container_width=True,
+            key=f"qp_st_jump_score_{verify_code}",
+            on_click=_jump_to_scoring_model,
+            args=(verify_code,),
+        )
+
+    # 4-Dimension Startup Score Breakdown Strip
+    st.markdown(
+        f"""
+        <div class="qp-diagnosis-box">
+            <div style="font-weight:700;color:#38BDF8;margin-bottom:0.35rem;">
+                {html.escape(str(hit_row['形态标签']))} · {html.escape(str(hit_row['名称']))}（{html.escape(verify_code)} · {html.escape(str(hit_row['所属行业']))}） ｜ 启动信号评分 {float(hit_row['启动信号评分']):.1f} / 100
+            </div>
+            <div style="margin-bottom:0.3rem;">
+                <strong>分项拆解：</strong>
+                横盘蓄势 {float(hit_row['蓄势分']):.1f}/25 ｜
+                突破力度 {float(hit_row['突破分']):.1f}/30 ｜
+                回踩支撑 {float(hit_row['支撑分']):.1f}/25 ｜
+                均线趋势 {float(hit_row['趋势分']):.1f}/20
+            </div>
+            <div style="color:#CBD5E1;">📌 触发依据：{html.escape(str(hit_row['触发详情']))}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    k_df = kline_map.get(verify_code)
+    if k_df is None or k_df.empty:
+        try:
+            k_df = fetch_stock_daily(symbol=verify_code, days=155, adjust="qfq")
+        except Exception as exc:
+            st.warning(f"暂未能加载 {verify_code} 历史 K 线图：{exc}")
+            k_df = None
+
+    if k_df is not None and not k_df.empty:
+        st.plotly_chart(build_short_term_kline_figure(k_df, hit_row), use_container_width=True)
+
+    st.divider()
+    st.caption("⚠️ 风险提示：形态信号基于历史量价规律量化筛选，仅供短线研究参考，不构成投资建议。")
+
+
 PAGE_ROUTES: dict[str, Callable[[], None]] = {
     MENU_STOCK_PROFILE: render_stock_profile_page,
     MENU_WATCHLIST: render_watchlist_page,
@@ -4440,6 +4976,7 @@ PAGE_ROUTES: dict[str, Callable[[], None]] = {
     MENU_TIMESERIES_LAB: render_timeseries_lab_page,
     MENU_OPTIONS_SENTIMENT: render_options_sentiment_page,
     MENU_INDUSTRY_PANORAMA: render_industry_panorama_page,
+    MENU_SHORT_TERM: render_short_term_page,
 }
 
 

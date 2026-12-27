@@ -1,0 +1,689 @@
+"""Short-term (1-2 trading day) K-line breakout & pullback opportunity screening engine."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import datetime
+import math
+from typing import Any, Callable
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+from data_loader import (
+    _attach_streamlit_ctx,
+    attach_industry_to_snapshot,
+    fetch_stock_daily,
+    get_current_streamlit_ctx,
+    get_industry_mapping,
+    get_market_snapshot,
+)
+
+PATTERN_PULLBACK = "突破回踩不破位"
+PATTERN_BREAKOUT = "刚刚放量启动"
+
+PATTERN_BADGE_MAP: dict[str, str] = {
+    PATTERN_PULLBACK: "🔥 突破回踩企稳",
+    PATTERN_BREAKOUT: "🚀 横盘放量首突",
+}
+
+STARTUP_SCORE_SPECS: list[dict[str, Any]] = [
+    {
+        "key": "consolidation",
+        "col": "蓄势分",
+        "name": "横盘蓄势充分度",
+        "max_pts": 25,
+        "desc": "考察突破前横盘周期长度（20–60日）、箱体振幅与 VCP 波动收敛度，以及 MA5/10/20 均线粘合程度。",
+    },
+    {
+        "key": "breakout",
+        "col": "突破分",
+        "name": "突破量能与K线力度",
+        "max_pts": 30,
+        "desc": "考察突破日相对前 20 日均量的放量倍数（严格 shift(1)）、实体阳线饱满度、上影线克制程度与换手充分性。",
+    },
+    {
+        "key": "support",
+        "col": "支撑分",
+        "name": "回踩支撑质量",
+        "max_pts": 25,
+        "desc": "回踩型考察缩量幅度、精准守住箱体上沿/MA10 支撑及最新日止跌企稳；首突型按收盘贴近最高价强势度折算。",
+    },
+    {
+        "key": "trend_health",
+        "col": "趋势分",
+        "name": "均线与趋势健康度",
+        "max_pts": 20,
+        "desc": "考察均线多头初发散、收盘站稳 MA20/MA60 之上，以及当前价相对近 90 日高点的套牢盘阻力轻重。",
+    },
+]
+
+
+def _clip(val: float, lo: float, hi: float) -> float:
+    if not math.isfinite(val):
+        return lo
+    return float(max(lo, min(hi, val)))
+
+
+# ---------------------------------------------------------------------------
+# Stage 1: Fast Vectorized Full-Market Coarse Filter (200-300 Candidates)
+# ---------------------------------------------------------------------------
+
+def coarse_filter_candidates(
+    snapshot_df: pd.DataFrame,
+    industry_map_df: pd.DataFrame | None = None,
+    max_candidates: int = 260,
+    exclude_bse: bool = True,
+    min_amount_yi: float = 1.0,
+    min_turnover_pct: float = 1.5,
+    max_turnover_pct: float = 20.0,
+) -> pd.DataFrame:
+    """Vectorized coarse filter over all A-shares to pick 200-300 high-likelihood candidates.
+
+    Filters out ST/delisting, suspended, BSE (optional), unbuyable limit-ups, illiquid names,
+    and severely overextended / collapsing stocks without making any per-stock K-line calls.
+    """
+    if snapshot_df is None or snapshot_df.empty:
+        return pd.DataFrame()
+
+    df = attach_industry_to_snapshot(snapshot_df, industry_map_df)
+    code_s = df["代码"].astype(str)
+    name_s = df["名称"].astype(str).str.upper()
+
+    price = pd.to_numeric(df["最新价"], errors="coerce")
+    pct = pd.to_numeric(df["涨跌幅"], errors="coerce")
+    amount = pd.to_numeric(df["成交额"], errors="coerce")
+    turnover = pd.to_numeric(df["换手率"], errors="coerce") if "换手率" in df.columns else pd.Series(np.nan, index=df.index)
+    amp = pd.to_numeric(df["振幅"], errors="coerce") if "振幅" in df.columns else pd.Series(np.nan, index=df.index)
+    vol_ratio = pd.to_numeric(df["量比"], errors="coerce") if "量比" in df.columns else pd.Series(np.nan, index=df.index)
+    ret60 = pd.to_numeric(df["60日涨跌幅"], errors="coerce") if "60日涨跌幅" in df.columns else pd.Series(np.nan, index=df.index)
+
+    # 1) Basic tradability & exclusion rules
+    mask = price.notna() & (price > 2.0) & amount.notna() & (amount >= min_amount_yi * 1e8)
+    mask &= ~name_s.str.contains(r"ST|退", regex=True, na=False)
+    mask &= ~name_s.str.match(r"^(N|C)", na=False)  # Exclude brand-new IPOs lacking consolidation history
+
+    if exclude_bse:
+        mask &= ~code_s.str.startswith(("92", "8", "4"))
+
+    # Exclude unbuyable limit-up / one-line limit-up stocks
+    is_20pct_board = code_s.str.startswith(("30", "68"))
+    limit_cap = np.where(is_20pct_board, 19.65, 9.75)
+    mask &= pct.notna() & (pct < limit_cap) & (pct > -8.5)
+    if amp.notna().any():
+        one_line_up = (pct >= 9.4) & (amp <= 0.6)
+        mask &= ~one_line_up.fillna(False)
+
+    # 2) Healthy active turnover window
+    if turnover.notna().any():
+        mask &= turnover.notna() & (turnover >= min_turnover_pct) & (turnover <= max_turnover_pct)
+
+    # 3) Avoid severely overextended (>60%) or deep unilateral downtrends (<-25%) over 60D
+    if ret60.notna().any():
+        mask &= ret60.isna() | ((ret60 >= -25.0) & (ret60 <= 55.0))
+
+    cand = df.loc[mask].copy()
+    if cand.empty:
+        return cand
+
+    # Rank filtered stocks to pick the top 200-300 most likely breakout / pullback setups
+    c_ret60 = pd.to_numeric(cand["60日涨跌幅"], errors="coerce") if "60日涨跌幅" in cand.columns else pd.Series(5.0, index=cand.index)
+    c_vr = pd.to_numeric(cand["量比"], errors="coerce") if "量比" in cand.columns else pd.Series(1.0, index=cand.index)
+    c_pct = pd.to_numeric(cand["涨跌幅"], errors="coerce").fillna(0.0)
+    c_amt = pd.to_numeric(cand["成交额"], errors="coerce").fillna(0.0)
+
+    # Favor sweet-spot 60D range (-12% to +32%) where consolidation -> breakout/pullback clusters
+    r60_sweet = (1.0 - ((c_ret60.fillna(8.0) - 10.0).abs() / 35.0)).clip(0.0, 1.0)
+    # Favor either active volume (fresh breakout) OR calm-to-active pullback (not dead, not crashing)
+    vr_priority = np.where(
+        c_vr.fillna(1.0) >= 1.25,
+        np.clip(c_vr.fillna(1.0) / 2.2, 0.5, 1.2),
+        np.where((c_pct >= -3.5) & (c_vr.fillna(1.0) >= 0.55), 0.72, 0.45),
+    )
+    # Prefer mild-to-positive daily action (-3.5% ~ +8%) over deep red breakdowns
+    day_priority = np.where(c_pct >= 0.0, 0.85 + 0.15 * np.tanh(c_pct / 4.0), np.clip(0.80 + c_pct / 12.0, 0.2, 0.8))
+    amt_rank = np.log1p(c_amt).rank(pct=True)
+
+    cand["_pre_rank"] = 0.35 * r60_sweet + 0.30 * vr_priority + 0.20 * day_priority + 0.15 * amt_rank
+    cand = cand.sort_values("_pre_rank", ascending=False).head(max_candidates).drop(columns=["_pre_rank"]).reset_index(drop=True)
+    return cand
+
+
+# ---------------------------------------------------------------------------
+# Stage 2 & 3: Single-Stock K-Line Pattern Detector & 0-100 Startup Scorer
+# ---------------------------------------------------------------------------
+
+def _find_best_consolidation_box(
+    high: np.ndarray,
+    low: np.ndarray,
+    close: np.ndarray,
+    ma5: np.ndarray,
+    ma10: np.ndarray,
+    ma20: np.ndarray,
+    b_idx: int,
+    min_box_days: int,
+    max_box_days: int = 60,
+    max_box_amp: float = 0.32,
+) -> dict[str, Any] | None:
+    """Find the longest valid pre-breakout consolidation / VCP box strictly before index `b_idx`."""
+    upper_len = min(max_box_days, b_idx)
+    if upper_len < min_box_days:
+        return None
+
+    # MA convergence right before breakout (bar b_idx - 1) — strictly no look-ahead
+    pre_bar = b_idx - 1
+    m5, m10, m20 = ma5[pre_bar], ma10[pre_bar], ma20[pre_bar]
+    c_pre = close[pre_bar]
+    if not (math.isfinite(m5) and math.isfinite(m10) and math.isfinite(m20) and c_pre > 0):
+        return None
+    ma_spread = (max(m5, m10, m20) - min(m5, m10, m20)) / c_pre
+    if ma_spread > 0.095:
+        return None
+
+    best_box: dict[str, Any] | None = None
+    # Search from longest to shortest so the first valid box captures the fullest accumulation base
+    for length in range(upper_len, min_box_days - 1, -2):
+        start = b_idx - length
+        w_high = high[start:b_idx]
+        w_low = low[start:b_idx]
+        w_close = close[start:b_idx]
+
+        # Robust box top & bottom: use 95th percentile of intraday highs anchored to max close
+        close_max = float(np.max(w_close))
+        close_min = float(np.min(w_close))
+        high_q95 = float(np.quantile(w_high, 0.95))
+        low_q05 = float(np.quantile(w_low, 0.05))
+
+        box_high = max(close_max, high_q95)
+        box_low = min(close_min, low_q05)
+        if box_low <= 0:
+            continue
+
+        box_amp = (box_high - box_low) / box_low
+        if box_amp > max_box_amp:
+            continue
+
+        # Ensure price right before breakout wasn't already way above the box
+        if c_pre > box_high * 1.015:
+            continue
+
+        # VCP contraction metric: compare volatility of last 10 days vs prior portion of box
+        split = max(start + 5, b_idx - 10)
+        early_slice = close[start:split]
+        late_slice = close[split:b_idx]
+        early_rng = (float(np.max(early_slice)) - float(np.min(early_slice))) / max(float(np.min(early_slice)), 1e-6)
+        late_rng = (float(np.max(late_slice)) - float(np.min(late_slice))) / max(float(np.min(late_slice)), 1e-6)
+        vcp_ratio = late_rng / max(early_rng, 0.03)
+
+        best_box = {
+            "box_days": int(length),
+            "box_start_idx": int(start),
+            "box_end_idx": int(b_idx - 1),
+            "box_high": float(box_high),
+            "box_low": float(box_low),
+            "box_amp": float(box_amp),
+            "ma_spread": float(ma_spread),
+            "vcp_ratio": float(vcp_ratio),
+        }
+        break
+
+    return best_box
+
+
+def analyze_stock_startup_pattern(
+    df: pd.DataFrame,
+    meta_row: dict[str, Any],
+    min_box_days: int = 20,
+    vol_mult_threshold: float = 1.5,
+) -> dict[str, Any] | None:
+    """Detect Pattern A (突破回踩不破位) or Pattern B (刚刚放量启动) and score 0-100."""
+    if df is None or len(df) < max(min_box_days + 12, 38):
+        return None
+
+    work = df.tail(95).reset_index(drop=True).copy()
+    n = len(work)
+
+    open_p = pd.to_numeric(work["open"], errors="coerce").to_numpy(dtype=float)
+    high_p = pd.to_numeric(work["high"], errors="coerce").to_numpy(dtype=float)
+    low_p = pd.to_numeric(work["low"], errors="coerce").to_numpy(dtype=float)
+    close_p = pd.to_numeric(work["close"], errors="coerce").to_numpy(dtype=float)
+    vol = pd.to_numeric(work["volume"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    dates = pd.to_datetime(work["date"]).dt.strftime("%Y-%m-%d").tolist()
+
+    close_s = pd.Series(close_p)
+    vol_s = pd.Series(vol)
+    ma5 = close_s.rolling(5, min_periods=5).mean().to_numpy(dtype=float)
+    ma10 = close_s.rolling(10, min_periods=10).mean().to_numpy(dtype=float)
+    ma20 = close_s.rolling(20, min_periods=15).mean().to_numpy(dtype=float)
+    ma60 = close_s.rolling(60, min_periods=35).mean().to_numpy(dtype=float)
+    # Strictly shift(1) so breakout volume multiple has zero look-ahead bias
+    vol_ma20 = vol_s.shift(1).rolling(20, min_periods=10).mean().to_numpy(dtype=float)
+    pct_arr = (close_s.pct_change() * 100.0).fillna(0.0).to_numpy(dtype=float)
+
+    best_candidate: dict[str, Any] | None = None
+
+    # Scan candidate breakout bars over the last 9 trading days (days_ago = 0..8)
+    for days_ago in range(0, 9):
+        b = (n - 1) - days_ago
+        if b < max(min_box_days, 20):
+            continue
+
+        vm20_b = vol_ma20[b]
+        if not (math.isfinite(vm20_b) and vm20_b > 0):
+            continue
+
+        vol_mult_b = float(vol[b] / vm20_b)
+        req_vol = max(vol_mult_threshold, 1.55) if days_ago <= 1 else vol_mult_threshold
+        if vol_mult_b < req_vol:
+            continue
+
+        # Breakout bar must be a genuine bullish candle
+        o_b, h_b, l_b, c_b = open_p[b], high_p[b], low_p[b], close_p[b]
+        if not (o_b > 0 and c_b > o_b and pct_arr[b] >= 1.5):
+            continue
+
+        candle_span = max(h_b - l_b, 1e-6)
+        body_pct = (c_b - o_b) / o_b
+        upper_shadow_ratio = (h_b - max(o_b, c_b)) / candle_span
+        close_pos_in_bar = (c_b - l_b) / candle_span
+
+        box = _find_best_consolidation_box(
+            high=high_p,
+            low=low_p,
+            close=close_p,
+            ma5=ma5,
+            ma10=ma10,
+            ma20=ma20,
+            b_idx=b,
+            min_box_days=min_box_days,
+        )
+        if box is None:
+            continue
+
+        box_high = box["box_high"]
+        box_low = box["box_low"]
+        # Breakout close must cleanly clear box resistance
+        if c_b <= box_high * 0.998:
+            continue
+        breakout_margin = (c_b - box_high) / box_high
+
+        # Evaluate Pattern B (days_ago in 0..1) vs Pattern A (days_ago in 2..8)
+        pattern_type: str | None = None
+        support_score = 0.0
+        pullback_vol_ratio = float("nan")
+        support_desc = ""
+
+        if days_ago <= 1:
+            # Pattern B: Fresh volume breakout (recent 1-2 trading days)
+            if body_pct < 0.015 and pct_arr[b] < 2.2:
+                continue
+            if upper_shadow_ratio > 0.45:
+                continue
+
+            if days_ago == 1:
+                # Latest bar (b+1) must hold firmly above box ceiling without panic dump
+                if close_p[-1] < box_high * 0.985 or pct_arr[-1] < -4.0:
+                    continue
+                hold_bonus = 4.0 if close_p[-1] >= c_b * 0.99 else 1.0
+            else:
+                hold_bonus = 2.0
+
+            pattern_type = PATTERN_BREAKOUT
+            # Convert breakout closing strength into 0-25 support/conviction score
+            margin_pts = _clip(8.0 - abs(breakout_margin - 0.035) * 90.0, 2.0, 8.0)
+            close_pts = _clip(close_pos_in_bar * 11.0, 2.0, 11.0)
+            shadow_pts = _clip((1.0 - upper_shadow_ratio / 0.45) * 4.0, 0.0, 4.0)
+            support_score = _clip(margin_pts + close_pts + shadow_pts + hold_bonus, 0.0, 25.0)
+            support_desc = (
+                f"今日刚放量突破箱体上沿(¥{box_high:.2f})"
+                if days_ago == 0
+                else f"昨日放量突破(¥{box_high:.2f})，今日强势稳守"
+            )
+
+        else:
+            # Pattern A: Volume breakout followed by shrunken-volume pullback holding support
+            post_close = close_p[b + 1 :]
+            post_low = low_p[b + 1 :]
+            post_vol = vol[b + 1 :]
+            post_ma10 = ma10[b + 1 :]
+            post_days = len(post_close)
+            if post_days < 1 or post_days > 8:
+                continue
+
+            # Must show genuine pullback / consolidation (not already rocketed +20% away)
+            if close_p[-1] > c_b * 1.14:
+                continue
+            min_post_low = float(np.min(post_low))
+            min_post_close = float(np.min(post_close))
+            # Check that pullback came reasonably close to support / had a pause
+            if min_post_low > c_b * 1.04 and float(np.min(pct_arr[b + 1 :])) > 1.0:
+                continue
+
+            # Volume contraction check: average pullback volume strictly below 75% of breakout day volume
+            avg_pb_vol = float(np.mean(post_vol))
+            pullback_vol_ratio = avg_pb_vol / max(float(vol[b]), 1e-6)
+            if pullback_vol_ratio > 0.75:
+                continue
+
+            # Support integrity: closing price & latest close must hold box_high (-2% tol) OR MA10
+            box_floor = box_high * 0.98
+            holds_box = (min_post_close >= box_floor) and (close_p[-1] >= box_floor)
+            holds_ma10 = bool(
+                np.all(np.isnan(post_ma10) | (post_close >= post_ma10 * 0.992))
+                and math.isfinite(ma10[-1])
+                and close_p[-1] >= ma10[-1] * 0.995
+            )
+            if not (holds_box or holds_ma10):
+                continue
+
+            # Latest bar stabilization check (avoid catching heavy red waterfall breakdown)
+            latest_vol_shrunk = vol[-1] <= vol[b] * 0.85
+            latest_stabilized = (
+                close_p[-1] >= open_p[-1] * 0.995
+                or pct_arr[-1] >= -1.8
+                or (latest_vol_shrunk and pct_arr[-1] >= -3.0)
+            )
+            if not latest_stabilized:
+                continue
+
+            pattern_type = PATTERN_PULLBACK
+
+            # Score pullback support quality (0-25 pts)
+            # 1) Shrinkage sharpness (0-10 pts)
+            shrink_pts = _clip((0.85 - pullback_vol_ratio) / 0.45 * 10.0, 2.0, 10.0)
+            # 2) Precision of holding box_high / MA10 support (0-9 pts)
+            if holds_box and min_post_low >= box_high * 0.985:
+                dist_to_top = abs(min_post_low - box_high) / box_high
+                prec_pts = _clip(9.0 - dist_to_top * 65.0, 5.0, 9.0)
+                sup_label = f"箱体上沿(¥{box_high:.2f})"
+            elif holds_box:
+                prec_pts = 6.5
+                sup_label = f"箱体上沿(¥{box_high:.2f})"
+            else:
+                prec_pts = 5.5
+                sup_label = f"MA10(¥{ma10[-1]:.2f})"
+            # 3) Latest bar stabilization / turning up (0-6 pts)
+            if close_p[-1] > open_p[-1] and pct_arr[-1] > 0.3:
+                stab_pts = 6.0
+                turn_txt = "最新日收阳转强"
+            elif close_p[-1] >= open_p[-1] * 0.995:
+                stab_pts = 4.5
+                turn_txt = "最新日止跌企稳"
+            else:
+                stab_pts = 3.0
+                turn_txt = "缩量回踩守位"
+
+            support_score = _clip(shrink_pts + prec_pts + stab_pts, 0.0, 25.0)
+            support_desc = f"缩量回踩({pullback_vol_ratio * 100:.0f}%量){sup_label}未破，{turn_txt}"
+
+        # -------------------------------------------------------------------
+        # Independent 4-Dimension Startup Signal Scoring (0-100 pts)
+        # -------------------------------------------------------------------
+
+        # 1) 横盘蓄势充分度 (0-25 pts)
+        len_pts = _clip((box["box_days"] - 16.0) / 40.0 * 9.0, 2.0, 9.0)
+        amp_pts = _clip((0.34 - box["box_amp"]) / 0.24 * 8.0, 1.5, 8.0)
+        vcp_pts = _clip((1.25 - box["vcp_ratio"]) / 0.80 * 4.0, 0.5, 4.0)
+        ma_conv_pts = _clip((0.095 - box["ma_spread"]) / 0.08 * 4.0, 0.5, 4.0)
+        consolidation_score = _clip(len_pts + amp_pts + vcp_pts + ma_conv_pts, 0.0, 25.0)
+
+        # 2) 突破量能与K线力度 (0-30 pts)
+        vol_pts = _clip(8.0 + (vol_mult_b - 1.4) * 5.2, 6.0, 15.0)
+        body_pts = _clip(body_pct / 0.065 * 9.0, 2.0, 9.0)
+        clean_candle_pts = _clip((1.0 - upper_shadow_ratio / 0.55) * 6.0, 1.0, 6.0)
+        breakout_score = _clip(vol_pts + body_pts + clean_candle_pts, 0.0, 30.0)
+
+        # 3) 回踩支撑质量 (0-25 pts) -> computed above
+
+        # 4) 均线与趋势健康度 (0-20 pts)
+        c_last = close_p[-1]
+        m5_l, m10_l, m20_l, m60_l = ma5[-1], ma10[-1], ma20[-1], ma60[-1]
+        fan_pts = 0.0
+        if math.isfinite(m5_l) and math.isfinite(m10_l) and m5_l >= m10_l:
+            fan_pts += 4.0
+        if math.isfinite(m10_l) and math.isfinite(m20_l) and m10_l >= m20_l:
+            fan_pts += 4.0
+        if math.isfinite(m20_l) and c_last >= m20_l:
+            fan_pts += 4.0
+        if math.isfinite(m60_l) and c_last >= m60_l:
+            fan_pts += 3.0
+
+        # Overhead supply check: proximity to 90D high (less trapped overhead supply = higher score)
+        hi_90 = float(np.max(high_p))
+        prox_90 = c_last / max(hi_90, 1e-6)
+        supply_pts = _clip((prox_90 - 0.72) / 0.28 * 5.0, 0.0, 5.0)
+        trend_score = _clip(fan_pts + supply_pts, 0.0, 20.0)
+
+        total_score = round(_clip(consolidation_score + breakout_score + support_score + trend_score, 0.0, 100.0), 1)
+
+        days_label = "今日" if days_ago == 0 else f"{days_ago}日前"
+        reason = (
+            f"横盘{box['box_days']}日振幅{box['box_amp'] * 100:.1f}%，"
+            f"{days_label}{vol_mult_b:.1f}倍量突破，{support_desc}"
+        )
+
+        rec = {
+            "代码": str(meta_row["代码"]),
+            "名称": str(meta_row["名称"]),
+            "所属行业": str(meta_row.get("大类行业", "综合")),
+            "最新价": round(float(c_last), 2),
+            "涨跌幅": round(float(meta_row.get("涨跌幅", pct_arr[-1])), 2),
+            "成交额(亿)": round(float(meta_row.get("成交额", 0.0)) / 1e8, 2)
+            if pd.notna(meta_row.get("成交额"))
+            else float("nan"),
+            "换手率": round(float(meta_row.get("换手率", float("nan"))), 2)
+            if pd.notna(meta_row.get("换手率"))
+            else float("nan"),
+            "形态类型": pattern_type,
+            "形态标签": PATTERN_BADGE_MAP[pattern_type],
+            "启动信号评分": total_score,
+            "蓄势分": round(consolidation_score, 1),
+            "突破分": round(breakout_score, 1),
+            "支撑分": round(support_score, 1),
+            "趋势分": round(trend_score, 1),
+            "触发详情": reason,
+            # Chart annotation metadata
+            "box_high": round(float(box_high), 2),
+            "box_low": round(float(box_low), 2),
+            "box_days": int(box["box_days"]),
+            "box_start_date": dates[box["box_start_idx"]],
+            "box_end_date": dates[box["box_end_idx"]],
+            "breakout_date": dates[b],
+            "breakout_close": round(float(c_b), 2),
+            "breakout_vol_ratio": round(float(vol_mult_b), 2),
+            "days_since_breakout": int(days_ago),
+            "pullback_vol_ratio": round(float(pullback_vol_ratio), 2) if math.isfinite(pullback_vol_ratio) else float("nan"),
+        }
+
+        if best_candidate is None or rec["启动信号评分"] > best_candidate["启动信号评分"]:
+            best_candidate = rec
+
+    return best_candidate
+
+
+# ---------------------------------------------------------------------------
+# Daily Cached Orchestrator with Live Progress Support
+# ---------------------------------------------------------------------------
+
+def _execute_short_term_scan(
+    min_box_days: int = 20,
+    vol_mult_threshold: float = 1.5,
+    max_candidates: int = 260,
+    exclude_bse: bool = True,
+    max_results: int = 120,
+    max_workers: int = 6,
+    on_progress: Callable[[int, int, str], None] | None = None,
+) -> dict[str, Any]:
+    """Run full 3-stage short-term opportunity scan with concurrent K-line fetching."""
+    snapshot_df = get_market_snapshot()
+    industry_map_df = get_industry_mapping()
+    candidates_df = coarse_filter_candidates(
+        snapshot_df=snapshot_df,
+        industry_map_df=industry_map_df,
+        max_candidates=max_candidates,
+        exclude_bse=exclude_bse,
+    )
+
+    total_cands = len(candidates_df)
+    if total_cands == 0:
+        return {
+            "results_df": pd.DataFrame(),
+            "kline_map": {},
+            "meta": {
+                "scan_date": datetime.date.today().isoformat(),
+                "total_market": int(len(snapshot_df)),
+                "coarse_candidates": 0,
+                "scanned_ok": 0,
+                "matched_total": 0,
+                "pullback_count": 0,
+                "breakout_count": 0,
+            },
+        }
+
+    ctx = get_current_streamlit_ctx()
+    today_key = datetime.date.today().isoformat()
+    cand_records = candidates_df.to_dict(orient="records")
+
+    def _scan_one(row_dict: dict[str, Any]) -> tuple[str, dict[str, Any] | None, pd.DataFrame | None, bool]:
+        _attach_streamlit_ctx(ctx)
+        code = str(row_dict["代码"])
+        try:
+            k_df = _fetch_short_term_kline_daily_cached(code=code, trade_day_key=today_key)
+            hit = analyze_stock_startup_pattern(
+                df=k_df,
+                meta_row=row_dict,
+                min_box_days=min_box_days,
+                vol_mult_threshold=vol_mult_threshold,
+            )
+            return code, hit, (k_df.tail(90).reset_index(drop=True) if hit is not None else None), True
+        except Exception:
+            return code, None, None, False
+
+    hits: list[dict[str, Any]] = []
+    kline_map: dict[str, pd.DataFrame] = {}
+    scanned_ok = 0
+    done_cnt = 0
+
+    worker_cnt = min(max(1, int(max_workers)), total_cands)
+    with ThreadPoolExecutor(max_workers=worker_cnt) as executor:
+        futures = [executor.submit(_scan_one, rec) for rec in cand_records]
+        for fut in as_completed(futures):
+            c_code, hit, k_tail, ok_flag = fut.result()
+            done_cnt += 1
+            if ok_flag:
+                scanned_ok += 1
+            if hit is not None:
+                hits.append(hit)
+                if k_tail is not None:
+                    kline_map[c_code] = k_tail
+            if on_progress is not None:
+                on_progress(done_cnt, total_cands, c_code)
+
+    if hits:
+        res_df = (
+            pd.DataFrame(hits)
+            .sort_values(by=["启动信号评分", "突破分", "蓄势分"], ascending=[False, False, False])
+            .head(max_results)
+            .reset_index(drop=True)
+        )
+        res_df.insert(0, "排名", np.arange(1, len(res_df) + 1, dtype=int))
+        kept_codes = set(res_df["代码"].astype(str).tolist())
+        kline_map = {k: v for k, v in kline_map.items() if k in kept_codes}
+        pullback_cnt = int((res_df["形态类型"] == PATTERN_PULLBACK).sum())
+        breakout_cnt = int((res_df["形态类型"] == PATTERN_BREAKOUT).sum())
+    else:
+        res_df = pd.DataFrame()
+        pullback_cnt = 0
+        breakout_cnt = 0
+
+    return {
+        "results_df": res_df,
+        "kline_map": kline_map,
+        "meta": {
+            "scan_date": datetime.date.today().isoformat(),
+            "updated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "total_market": int(len(snapshot_df)),
+            "coarse_candidates": int(total_cands),
+            "scanned_ok": int(scanned_ok),
+            "matched_total": int(len(res_df)),
+            "pullback_count": pullback_cnt,
+            "breakout_count": breakout_cnt,
+            "snapshot_source": str(snapshot_df.attrs.get("source", "AkShare 全市场快照")),
+        },
+    }
+
+
+@st.cache_resource(show_spinner=False)
+def _get_daily_scan_cache_store() -> dict[tuple[Any, ...], dict[str, Any]]:
+    """Process-wide in-memory daily cache store (avoids Streamlit element replay conflicts)."""
+    return {}
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _fetch_short_term_kline_daily_cached(code: str, trade_day_key: str) -> pd.DataFrame:
+    """Daily in-memory cached 155-day qfq K-line per stock (pure data, zero UI calls)."""
+    _ = trade_day_key
+    return fetch_stock_daily(symbol=code, days=155, adjust="qfq")
+
+
+def _make_scan_cache_key(
+    trade_day_key: str,
+    min_box_days: int,
+    vol_mult_threshold: float,
+    max_candidates: int,
+    exclude_bse: bool,
+) -> tuple[Any, ...]:
+    return (
+        trade_day_key,
+        int(min_box_days),
+        round(float(vol_mult_threshold), 2),
+        int(max_candidates),
+        bool(exclude_bse),
+    )
+
+
+def scan_short_term_opportunities(
+    min_box_days: int = 20,
+    vol_mult_threshold: float = 1.5,
+    max_candidates: int = 260,
+    exclude_bse: bool = True,
+    on_progress: Callable[[int, int, str], None] | None = None,
+) -> dict[str, Any]:
+    """Public entrypoint: daily auto-updating short-term K-line pattern screener.
+
+    Uses pure `@st.cache_data(ttl=86400)` for per-stock daily K-lines plus a daily-keyed
+    in-memory result store so live progress bars work cleanly without Streamlit replay errors
+    and same-day revisits or filter switches return instantaneously.
+    """
+    today_key = datetime.date.today().isoformat()
+    cache_key = _make_scan_cache_key(
+        trade_day_key=today_key,
+        min_box_days=min_box_days,
+        vol_mult_threshold=vol_mult_threshold,
+        max_candidates=max_candidates,
+        exclude_bse=exclude_bse,
+    )
+    store = _get_daily_scan_cache_store()
+    # Evict any stale entries from prior calendar days automatically
+    for old_k in [k for k in store if k[0] != today_key]:
+        store.pop(old_k, None)
+
+    if cache_key in store:
+        return store[cache_key]
+
+    result = _execute_short_term_scan(
+        min_box_days=int(min_box_days),
+        vol_mult_threshold=round(float(vol_mult_threshold), 2),
+        max_candidates=int(max_candidates),
+        exclude_bse=bool(exclude_bse),
+        on_progress=on_progress,
+    )
+    store[cache_key] = result
+    return result
+
+
+def clear_short_term_cache() -> None:
+    """Clear daily short-term scan cache on manual re-scan."""
+    _get_daily_scan_cache_store().clear()
+    _fetch_short_term_kline_daily_cached.clear()
