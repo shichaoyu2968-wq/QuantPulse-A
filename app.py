@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import html
-import inspect
 import math
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -737,6 +736,73 @@ def inject_custom_css() -> None:
             font-size: 0.93rem;
             line-height: 1.65;
             margin: 0.65rem 0 1.0rem 0;
+        }
+
+        /* Version-independent dark financial terminal scrollable HTML tables */
+        .qp-tbl-wrap {
+            max-height: 480px;
+            overflow-y: auto;
+            overflow-x: auto;
+            border-radius: 10px;
+            border: 1px solid rgba(148, 163, 184, 0.20);
+            background: rgba(11, 17, 30, 0.92);
+            margin: 0.35rem 0 0.95rem 0;
+        }
+
+        .qp-tbl {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 0.84rem;
+            color: #E2E8F0;
+        }
+
+        .qp-tbl thead th {
+            position: sticky;
+            top: 0;
+            z-index: 2;
+            background: #132035;
+            color: #94A3B8;
+            font-weight: 700;
+            text-align: left;
+            padding: 0.62rem 0.72rem;
+            border-bottom: 1px solid rgba(56, 189, 248, 0.28);
+            white-space: nowrap;
+        }
+
+        .qp-tbl tbody td {
+            padding: 0.56rem 0.72rem;
+            border-bottom: 1px solid rgba(148, 163, 184, 0.10);
+            vertical-align: middle;
+        }
+
+        .qp-tbl tbody tr:hover {
+            background: rgba(56, 189, 248, 0.08);
+        }
+
+        .qp-tbl-num {
+            font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+        }
+
+        .qp-bar-cell {
+            display: flex;
+            align-items: center;
+            gap: 0.48rem;
+            min-width: 118px;
+        }
+
+        .qp-bar-track {
+            flex: 1;
+            height: 7px;
+            border-radius: 999px;
+            background: rgba(148, 163, 184, 0.18);
+            overflow: hidden;
+        }
+
+        .qp-bar-fill {
+            height: 100%;
+            border-radius: 999px;
         }
         </style>
         """,
@@ -3806,22 +3872,49 @@ def render_scoring_model_page() -> None:
     )
 
 
-_ST_DATAFRAME_SUPPORTS_SELECT: bool = "on_select" in inspect.signature(st.dataframe).parameters
+def _score_bar_color(score: float) -> str:
+    if score >= 80.0:
+        return "#EF4444"
+    if score >= 65.0:
+        return "#F59E0B"
+    if score >= 45.0:
+        return "#38BDF8"
+    return "#10B981"
 
 
-def _safe_st_dataframe(data: Any, **kwargs: Any) -> Any:
-    """Call st.dataframe with on_select/selection_mode safely across all Streamlit versions."""
-    if not _ST_DATAFRAME_SUPPORTS_SELECT:
-        kwargs.pop("on_select", None)
-        kwargs.pop("selection_mode", None)
-        kwargs.pop("key", None)
+def _render_score_bar_html(val: float, suffix: str = " 分") -> str:
+    v = max(0.0, min(100.0, float(val))) if math.isfinite(float(val)) else 0.0
+    color = _score_bar_color(v)
+    return (
+        f'<div class="qp-bar-cell">'
+        f'<div class="qp-bar-track"><div class="qp-bar-fill" style="width:{v:.1f}%;background:{color};"></div></div>'
+        f'<span class="qp-tbl-num" style="color:{color};font-weight:700;">{v:.1f}{suffix}</span>'
+        f"</div>"
+    )
+
+
+def _render_pct_span_html(val: Any) -> str:
     try:
-        return st.dataframe(data, **kwargs)
-    except TypeError:
-        kwargs.pop("on_select", None)
-        kwargs.pop("selection_mode", None)
-        kwargs.pop("key", None)
-        return st.dataframe(data, **kwargs)
+        num = float(val)
+    except (TypeError, ValueError):
+        return '<span class="qp-tbl-num qp-flat-text">--</span>'
+    if not math.isfinite(num) or abs(num) < 0.005:
+        return '<span class="qp-tbl-num qp-flat-text">0.00%</span>'
+    cls = "qp-up-text" if num > 0 else "qp-down-text"
+    sign = "+" if num > 0 else ""
+    return f'<span class="qp-tbl-num {cls}" style="font-weight:700;">{sign}{num:.2f}%</span>'
+
+
+def _render_rating_pill_html(rating: str) -> str:
+    tone_map = {
+        "强烈看涨": "strong_bull",
+        "偏多看涨": "bull",
+        "中性观望": "neutral",
+        "偏空谨慎": "bear",
+        "明显看跌": "strong_bear",
+    }
+    css = _rating_badge_style(tone_map.get(str(rating), "neutral"))
+    return f'<span class="qp-rating-pill" style="{css}">{html.escape(str(rating))}</span>'
 
 
 def _format_cn_pct_badge(val: Any) -> str:
@@ -4191,59 +4284,37 @@ def render_industry_panorama_page() -> None:
 
     st.markdown('<div class="qp-section-title">🏆 30 大类行业综合评分完整排行榜</div>', unsafe_allow_html=True)
 
-    sector_table_df = sectors_df[
-        [
-            "排名",
-            "大类行业",
-            "行业综合评分",
-            "行业评级",
-            "成分股数量",
-            "平均涨跌幅",
-            "高分股占比",
-            "行业总市值(亿)",
-            "最高分龙头",
-            "领涨标的",
-        ]
-    ].rename(
-        columns={
-            "成分股数量": "成分股数",
-            "平均涨跌幅": "平均涨跌幅(%)",
-            "高分股占比": "高分股占比(%)",
-            "行业总市值(亿)": "总市值(亿)",
-        }
-    ).copy()
+    # Pure HTML terminal table (zero column_config / ProgressColumn / Arrow compatibility issues on cloud hosts)
+    sec_rows_html: list[str] = []
+    for _, s_row in sectors_df.iterrows():
+        rank_i = int(s_row["排名"])
+        rank_clr = "#F59E0B" if rank_i <= 3 else ("#38BDF8" if rank_i <= 10 else "#94A3B8")
+        mcap_val = float(s_row["行业总市值(亿)"]) if pd.notna(s_row["行业总市值(亿)"]) else 0.0
+        sec_rows_html.append(
+            "<tr>"
+            f'<td class="qp-tbl-num" style="color:{rank_clr};font-weight:800;">#{rank_i}</td>'
+            f'<td style="font-weight:700;color:#F8FAFC;white-space:nowrap;">{html.escape(str(s_row["大类行业"]))}</td>'
+            f'<td>{_render_score_bar_html(float(s_row["行业综合评分"]), " 分")}</td>'
+            f'<td>{_render_rating_pill_html(str(s_row["行业评级"]))}</td>'
+            f'<td class="qp-tbl-num">{int(s_row["成分股数量"])} 只</td>'
+            f'<td>{_render_pct_span_html(s_row["平均涨跌幅"])}</td>'
+            f'<td>{_render_score_bar_html(float(s_row["高分股占比"]), "%")}</td>'
+            f'<td class="qp-tbl-num">{mcap_val:,.1f}</td>'
+            f'<td style="color:#CBD5E1;white-space:nowrap;">{html.escape(str(s_row["最高分龙头"]))}</td>'
+            f'<td style="color:#CBD5E1;white-space:nowrap;">{html.escape(str(s_row["领涨标的"]))}</td>'
+            "</tr>"
+        )
 
-    # Pure DataFrame + native column_config (never mix Pandas Styler with ProgressColumn!)
-    sector_table_df["行业评级"] = sector_table_df["行业评级"].map(_format_rating_badge)
-    sector_table_df["平均涨跌幅(%)"] = sector_table_df["平均涨跌幅(%)"].map(_format_cn_pct_badge)
-    sector_table_df["行业综合评分"] = pd.to_numeric(sector_table_df["行业综合评分"], errors="coerce").fillna(0.0)
-    sector_table_df["高分股占比(%)"] = pd.to_numeric(sector_table_df["高分股占比(%)"], errors="coerce").fillna(0.0)
-
-    st.dataframe(
-        sector_table_df,
-        use_container_width=True,
-        hide_index=True,
-        height=490,
-        column_config={
-            "排名": st.column_config.NumberColumn("排名", format="#%d", width="small"),
-            "大类行业": st.column_config.TextColumn("大类行业", width="medium"),
-            "行业综合评分": st.column_config.ProgressColumn(
-                "行业综合评分",
-                min_value=0.0,
-                max_value=100.0,
-                format="%.1f 分",
-            ),
-            "行业评级": st.column_config.TextColumn("行业评级", width="small"),
-            "成分股数": st.column_config.NumberColumn("成分股数", format="%d 只", width="small"),
-            "平均涨跌幅(%)": st.column_config.TextColumn("平均涨跌幅", width="small"),
-            "高分股占比(%)": st.column_config.ProgressColumn(
-                "高分股占比(≥70分)",
-                min_value=0.0,
-                max_value=100.0,
-                format="%.1f%%",
-            ),
-            "总市值(亿)": st.column_config.NumberColumn("总市值(亿)", format="%.1f"),
-        },
+    st.markdown(
+        '<div class="qp-tbl-wrap"><table class="qp-tbl">'
+        "<thead><tr>"
+        "<th>排名</th><th>大类行业</th><th>行业综合评分</th><th>行业评级</th>"
+        "<th>成分股数</th><th>平均涨跌幅</th><th>高分股占比(≥70分)</th>"
+        "<th>总市值(亿)</th><th>最高分龙头</th><th>领涨标的</th>"
+        "</tr></thead>"
+        f"<tbody>{''.join(sec_rows_html)}</tbody>"
+        "</table></div>",
+        unsafe_allow_html=True,
     )
 
     # =========================================================================
@@ -4322,7 +4393,7 @@ def render_industry_panorama_page() -> None:
         scope_caption = f"{scope_caption} · 命中 {len(view_df):,} 只"
 
     view_df = view_df.reset_index(drop=True)
-    st.caption(f"{scope_caption}（提示：可直接点击表格任意一行选中股票，或使用下方快捷操作栏一键加自选/跳转K线与深度评分）")
+    st.caption(f"{scope_caption}（提示：可使用下方快捷操作栏一键加入自选或跳转 K 线与深度评分）")
 
     if view_df.empty:
         st.info("未找到匹配当前关键词的股票，请尝试更换关键词或切换至「全市场」搜索范围。")
@@ -4350,45 +4421,26 @@ def render_industry_panorama_page() -> None:
         }
     ).copy()
 
-    # Pure DataFrame + native column_config (avoids Styler + ProgressColumn hang across Streamlit versions)
+    # Plain st.dataframe without column_config/on_select/Styler (100% compatible with ModelScope Streamlit)
+    constituent_display["最新价"] = pd.to_numeric(constituent_display["最新价"], errors="coerce").map(
+        lambda v: f"¥{v:.2f}" if pd.notna(v) and math.isfinite(float(v)) else "--"
+    )
     constituent_display["涨跌幅"] = constituent_display["涨跌幅"].map(_format_cn_pct_badge)
     constituent_display["60日涨跌幅"] = constituent_display["60日涨跌幅"].map(_format_cn_pct_badge)
+    constituent_display["量比"] = pd.to_numeric(constituent_display["量比"], errors="coerce").map(
+        lambda v: f"{v:.2f}" if pd.notna(v) and math.isfinite(float(v)) else "--"
+    )
+    constituent_display["总市值(亿)"] = pd.to_numeric(constituent_display["总市值(亿)"], errors="coerce").map(
+        lambda v: f"{v:,.1f}" if pd.notna(v) and math.isfinite(float(v)) else "--"
+    )
+    constituent_display["个股评分"] = pd.to_numeric(constituent_display["个股评分"], errors="coerce").round(1)
     constituent_display["评级"] = constituent_display["评级"].map(_format_rating_badge)
-    constituent_display["个股评分"] = pd.to_numeric(constituent_display["个股评分"], errors="coerce").fillna(0.0)
 
-    col_cfg: dict[str, Any] = {
-        "排名": st.column_config.NumberColumn("排名", format="#%d", width="small"),
-        "代码": st.column_config.TextColumn("代码", width="small"),
-        "名称": st.column_config.TextColumn("名称", width="small"),
-        "最新价": st.column_config.NumberColumn("最新价", format="¥%.2f"),
-        "涨跌幅": st.column_config.TextColumn("涨跌幅", width="small"),
-        "60日涨跌幅": st.column_config.TextColumn("60日涨跌幅", width="small"),
-        "量比": st.column_config.NumberColumn("量比", format="%.2f"),
-        "总市值(亿)": st.column_config.NumberColumn("总市值(亿)", format="%.1f"),
-        "个股评分": st.column_config.ProgressColumn(
-            "个股评分",
-            min_value=0.0,
-            max_value=100.0,
-            format="%.1f 分",
-        ),
-        "评级": st.column_config.TextColumn("评级", width="small"),
-    }
-
-    table_event = _safe_st_dataframe(
+    st.dataframe(
         constituent_display,
         use_container_width=True,
         hide_index=True,
-        height=520,
-        column_config=col_cfg,
-        on_select="rerun",
-        selection_mode="single-row",
-        key="qp_sector_constituent_table",
     )
-
-    # Resolve target stock from clicked table row (priority) or quick-action selectbox
-    clicked_rows = []
-    if table_event is not None and hasattr(table_event, "selection"):
-        clicked_rows = list(table_event.selection.get("rows", []))
 
     quick_options = [
         f"{row['代码']} - {row['名称']}（{row['大类行业']} · {float(row['综合评分']):.1f}分 · {row['多空评级']}）"
@@ -4396,19 +4448,15 @@ def render_industry_panorama_page() -> None:
     ]
     quick_opt_to_code = {opt: str(code) for opt, code in zip(quick_options, view_df["代码"])}
 
-    default_quick_idx = clicked_rows[0] if (clicked_rows and 0 <= clicked_rows[0] < len(quick_options)) else 0
-
     st.markdown('<div class="qp-section-title">⚡ 标的快捷操作（一键加自选 / 跳转深度分析）</div>', unsafe_allow_html=True)
     act_c1, act_c2, act_c3, act_c4 = st.columns([2.5, 1.15, 1.15, 1.15])
 
     with act_c1:
         picked_quick_label = st.selectbox(
-            "当前已选目标标的（已联动表格选中行，也可直接切换）"
-            if clicked_rows
-            else "选择目标标的（或直接点击上方表格任意一行）",
+            "选择目标标的（支持输入代码或简称联想切换）",
             options=quick_options,
-            index=default_quick_idx,
-            key=f"qp_sector_action_box_{selected_industry}_{search_scope}_{keyword}_{default_quick_idx}",
+            index=0,
+            key=f"qp_sector_action_box_{selected_industry}_{search_scope}_{keyword}",
         )
         action_code = quick_opt_to_code[picked_quick_label]
 
@@ -4847,60 +4895,46 @@ def render_short_term_page() -> None:
         f'<div class="qp-section-title">🏆 今日短期机会排行榜（{html.escape(pattern_filter)} · 共 {len(filtered_df)} 只 · 按启动信号评分降序）</div>',
         unsafe_allow_html=True,
     )
-    st.caption("提示：可直接点击排行榜任意一行，下方 K 线形态验证图与快捷操作按钮将自动联动切换。")
+    st.caption("提示：下方「一键 K 线形态验证区」可切换任意标的查看箱体上沿支撑位与放量突破日标注。")
 
-    board_display = filtered_df[
-        [
-            "排名",
-            "代码",
-            "名称",
-            "所属行业",
-            "最新价",
-            "涨跌幅",
-            "形态标签",
-            "启动信号评分",
-            "触发详情",
-        ]
-    ].rename(
-        columns={
-            "形态标签": "形态类型标签",
-            "触发详情": "触发详情说明",
-        }
-    ).copy()
+    # Pure HTML dark-terminal leaderboard (zero column_config / ProgressColumn / on_select hang risk on cloud hosts)
+    st_rows_html: list[str] = []
+    for _, row in filtered_df.iterrows():
+        rank_i = int(row["排名"])
+        rank_clr = "#F59E0B" if rank_i <= 3 else ("#38BDF8" if rank_i <= 10 else "#94A3B8")
+        price_val = float(row["最新价"]) if pd.notna(row["最新价"]) else float("nan")
+        price_str = f"¥{price_val:.2f}" if math.isfinite(price_val) else "--"
+        badge_txt = str(row["形态标签"])
+        badge_bg = (
+            "color:#FCA5A5;background:rgba(239,68,68,0.16);border:1px solid rgba(239,68,68,0.40);"
+            if "回踩" in badge_txt
+            else "color:#FDE68A;background:rgba(245,158,11,0.16);border:1px solid rgba(245,158,11,0.42);"
+        )
+        st_rows_html.append(
+            "<tr>"
+            f'<td class="qp-tbl-num" style="color:{rank_clr};font-weight:800;">#{rank_i}</td>'
+            f'<td class="qp-tbl-num" style="color:#38BDF8;font-weight:700;">{html.escape(str(row["代码"]))}</td>'
+            f'<td style="font-weight:700;color:#F8FAFC;white-space:nowrap;">{html.escape(str(row["名称"]))}</td>'
+            f'<td style="color:#94A3B8;white-space:nowrap;">{html.escape(str(row["所属行业"]))}</td>'
+            f'<td class="qp-tbl-num">{price_str}</td>'
+            f'<td>{_render_pct_span_html(row["涨跌幅"])}</td>'
+            f'<td><span class="qp-rating-pill" style="{badge_bg}">{html.escape(badge_txt)}</span></td>'
+            f'<td>{_render_score_bar_html(float(row["启动信号评分"]), " 分")}</td>'
+            f'<td style="color:#CBD5E1;line-height:1.45;">{html.escape(str(row["触发详情"]))}</td>'
+            "</tr>"
+        )
 
-    # Pure DataFrame + native column_config (eliminates Styler + ProgressColumn freeze on cloud Streamlit)
-    board_display["涨跌幅"] = board_display["涨跌幅"].map(_format_cn_pct_badge)
-    board_display["启动信号评分"] = pd.to_numeric(board_display["启动信号评分"], errors="coerce").fillna(0.0)
-
-    table_evt = _safe_st_dataframe(
-        board_display,
-        use_container_width=True,
-        hide_index=True,
-        height=440,
-        column_config={
-            "排名": st.column_config.NumberColumn("排名", format="#%d", width="small"),
-            "代码": st.column_config.TextColumn("代码", width="small"),
-            "名称": st.column_config.TextColumn("名称", width="small"),
-            "所属行业": st.column_config.TextColumn("所属行业", width="small"),
-            "最新价": st.column_config.NumberColumn("最新价", format="¥%.2f"),
-            "涨跌幅": st.column_config.TextColumn("涨跌幅", width="small"),
-            "形态类型标签": st.column_config.TextColumn("形态类型标签", width="medium"),
-            "启动信号评分": st.column_config.ProgressColumn(
-                "启动信号评分",
-                min_value=0.0,
-                max_value=100.0,
-                format="%.1f 分",
-            ),
-            "触发详情说明": st.column_config.TextColumn("触发详情说明", width="large"),
-        },
-        on_select="rerun",
-        selection_mode="single-row",
-        key=f"qp_st_board_table_{pattern_filter}",
+    st.markdown(
+        '<div class="qp-tbl-wrap"><table class="qp-tbl">'
+        "<thead><tr>"
+        "<th>排名</th><th>代码</th><th>名称</th><th>所属行业</th>"
+        "<th>最新价</th><th>涨跌幅</th><th>形态类型标签</th>"
+        "<th>启动信号评分</th><th>触发详情说明</th>"
+        "</tr></thead>"
+        f"<tbody>{''.join(st_rows_html)}</tbody>"
+        "</table></div>",
+        unsafe_allow_html=True,
     )
-
-    clicked_rows = []
-    if table_evt is not None and hasattr(table_evt, "selection"):
-        clicked_rows = list(table_evt.selection.get("rows", []))
 
     # =========================================================================
     # One-Click K-Line Pattern Verification Area
@@ -4911,15 +4945,14 @@ def render_short_term_page() -> None:
         f"#{int(r['排名'])} {r['代码']} - {r['名称']} ｜ {r['形态标签']} ｜ {float(r['启动信号评分']):.1f}分"
         for _, r in filtered_df.iterrows()
     ]
-    default_idx = clicked_rows[0] if (clicked_rows and 0 <= clicked_rows[0] < len(pick_options)) else 0
 
     sel_col, btn_wl_col, btn_kline_col, btn_score_col = st.columns([2.6, 1.05, 1.15, 1.15])
     with sel_col:
         chosen_opt = st.selectbox(
-            "选择要验证 K 线形态的标的（默认排名第 1，或点击上方表格行联动）",
+            "选择要验证 K 线形态的标的（默认排名第 1，支持输入代码或名称快速定位）",
             options=pick_options,
-            index=default_idx,
-            key=f"qp_st_verify_pick_{pattern_filter}_{default_idx}",
+            index=0,
+            key=f"qp_st_verify_pick_{pattern_filter}",
         )
     chosen_idx = pick_options.index(chosen_opt) if chosen_opt in pick_options else 0
     hit_row = filtered_df.iloc[chosen_idx].to_dict()
@@ -4984,7 +5017,10 @@ def render_short_term_page() -> None:
             k_df = None
 
     if k_df is not None and not k_df.empty:
-        st.plotly_chart(build_short_term_kline_figure(k_df, hit_row), use_container_width=True)
+        try:
+            st.plotly_chart(build_short_term_kline_figure(k_df, hit_row), use_container_width=True)
+        except Exception as exc:
+            st.warning(f"K 线形态验证图渲染异常：{exc}")
 
     st.divider()
     st.caption("⚠️ 风险提示：形态信号基于历史量价规律量化筛选，仅供短线研究参考，不构成投资建议。")
