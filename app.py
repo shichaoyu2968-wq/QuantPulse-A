@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import inspect
 import math
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -3805,6 +3806,18 @@ def render_scoring_model_page() -> None:
     )
 
 
+_ST_DATAFRAME_SUPPORTS_SELECT: bool = "on_select" in inspect.signature(st.dataframe).parameters
+
+
+def _safe_st_dataframe(data: Any, **kwargs: Any) -> Any:
+    """Call st.dataframe with on_select/selection_mode only when supported by runtime Streamlit version."""
+    if not _ST_DATAFRAME_SUPPORTS_SELECT:
+        kwargs.pop("on_select", None)
+        kwargs.pop("selection_mode", None)
+        kwargs.pop("key", None)
+    return st.dataframe(data, **kwargs)
+
+
 def _style_cn_pct_cell(val: Any) -> str:
     """Apply Chinese market red-up / green-down styling for numeric percentage cells."""
     try:
@@ -4367,7 +4380,7 @@ def render_industry_panorama_page() -> None:
     else:
         table_payload = constituent_display
 
-    table_event = st.dataframe(
+    table_event = _safe_st_dataframe(
         table_payload,
         use_container_width=True,
         hide_index=True,
@@ -4779,6 +4792,7 @@ def render_short_term_page() -> None:
 
     # Overview banner + 4 KPI cards
     elapsed_sec = float(meta.get("elapsed_sec", 0.0))
+    kline_src_str = str(meta.get("kline_source", "多源自动探测"))
     st.markdown(
         f"""
         <div class="qp-quote-banner">
@@ -4786,13 +4800,21 @@ def render_short_term_page() -> None:
                 🔥 今日短期启动机会扫描（{html.escape(str(meta.get('scan_date', '--')))} · 命中 {meta['matched_total']} 只高潜力标的）
             </span>
             <span class="qp-quote-meta">
-                全市场 {meta['total_market']:,} 只 → 精准粗筛 {meta['coarse_candidates']} 只 → 90日形态校验 {meta['scanned_ok']} 只 ｜ 耗时 {elapsed_sec:.1f}s ｜ 当日缓存秒开
+                全市场 {meta['total_market']:,} 只 → 精准粗筛 {meta['coarse_candidates']} 只 → 90日形态校验 {meta['scanned_ok']} 只 ｜ K线源: {html.escape(kline_src_str)} ｜ 耗时 {elapsed_sec:.1f}s
             </span>
         </div>
         """,
         unsafe_allow_html=True,
     )
-    if meta.get("partial_timeout"):
+    if meta.get("scanned_ok", 0) < 20:
+        probe_info = meta.get("probe_status") or {}
+        probe_txt = " ｜ ".join(f"{k}: {v}" for k, v in probe_info.items()) if probe_info else "无探测信息"
+        err_txt = str(meta.get("sample_error", "")).strip()
+        st.warning(
+            f"当前环境仅成功拉取 {meta.get('scanned_ok', 0)}/{meta.get('coarse_candidates', 0)} 只 K 线（云端接口可能受限）。"
+            f"数据源探测：{probe_txt}" + (f"；异常样本：{err_txt}" if err_txt else "")
+        )
+    elif meta.get("partial_timeout"):
         st.warning(
             f"当前云端网络响应偏慢，已在安全时限内完成 {meta['scanned_ok']}/{meta['coarse_candidates']} 只候选股校验并即时展示已命中结果；可点击「🔄 重新扫描今日机会」补全。"
         )
@@ -4857,7 +4879,7 @@ def render_short_term_page() -> None:
         .format({"最新价": "¥{:.2f}", "涨跌幅": "{:+.2f}%"}, na_rep="--")
     )
 
-    table_evt = st.dataframe(
+    table_evt = _safe_st_dataframe(
         styled_board,
         use_container_width=True,
         hide_index=True,

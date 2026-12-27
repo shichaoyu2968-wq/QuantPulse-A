@@ -725,23 +725,23 @@ def create_fast_http_session(pool_size: int = 16) -> requests.Session:
     return session
 
 
-def fetch_stock_kline_fast_session(
-    symbol: str,
+_KLINE_SOURCE_LABELS: dict[str, str] = {
+    "tencent": "腾讯急速K线",
+    "eastmoney": "东方财富K线",
+    "sina": "新浪财经K线",
+}
+
+
+def _fetch_kline_tx_session(
+    code: str,
     session: requests.Session,
     bars: int = 95,
     adjust: str = "qfq",
     timeout: float = 3.5,
 ) -> pd.DataFrame:
-    """Ultra-fast pooled online daily qfq K-line fetcher (zero tqdm, zero Streamlit thread locks).
-
-    Uses the same official Tencent Finance `fqkline/get` endpoint backing `ak.stock_zh_a_hist_tx`
-    over a Keep-Alive socket pool (~10ms/stock across 12 workers, ~2s for 200+ stocks).
-    """
-    code = normalize_a_share_code(symbol)
     prefixed = to_market_prefixed_symbol(code)
     adj_flag = adjust if adjust in ("qfq", "hfq") else ""
     url = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
-
     resp = session.get(
         url,
         params={"param": f"{prefixed},day,,,{int(bars)},{adj_flag}", "type": "rtjson"},
@@ -754,13 +754,11 @@ def fetch_stock_kline_fast_session(
     if not raw_bars:
         return pd.DataFrame(columns=STANDARD_COLUMNS)
 
-    # Slice first 6 fields safely because ex-dividend days carry an extra trailing dict element
     trimmed = [bar[:6] for bar in raw_bars if isinstance(bar, (list, tuple)) and len(bar) >= 6]
     if not trimmed:
         return pd.DataFrame(columns=STANDARD_COLUMNS)
 
     raw_df = pd.DataFrame(trimmed, columns=["date", "open", "close", "high", "low", "volume"])
-    # Tencent fqkline volume is already in lots (手), matching STANDARD_COLUMNS
     raw_df["amount"] = pd.NA
     raw_df["pct_chg"] = pd.NA
     raw_df["turnover_pct"] = pd.NA
@@ -768,6 +766,172 @@ def fetch_stock_kline_fast_session(
     out.attrs["symbol"] = code
     out.attrs["source"] = "AkShare · 腾讯急速K线"
     return out
+
+
+def _fetch_kline_em_session(
+    code: str,
+    session: requests.Session,
+    bars: int = 95,
+    adjust: str = "qfq",
+    timeout: float = 3.5,
+) -> pd.DataFrame:
+    secid = f"1.{code}" if code.startswith(("6", "900")) else f"0.{code}"
+    fqt = "1" if adjust == "qfq" else ("2" if adjust == "hfq" else "0")
+    url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+    resp = session.get(
+        url,
+        params={
+            "secid": secid,
+            "fields1": "f1,f2,f3,f4,f5,f6",
+            "fields2": "f51,f52,f53,f54,f55,f56",
+            "klt": "101",
+            "fqt": fqt,
+            "end": "20500101",
+            "lmt": str(int(bars)),
+        },
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    klines = ((payload.get("data") or {}).get("klines")) or []
+    if not klines:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+
+    rows = [line.split(",")[:6] for line in klines if isinstance(line, str) and line.count(",") >= 5]
+    if not rows:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+
+    raw_df = pd.DataFrame(rows, columns=["date", "open", "close", "high", "low", "volume"])
+    raw_df["amount"] = pd.NA
+    raw_df["pct_chg"] = pd.NA
+    raw_df["turnover_pct"] = pd.NA
+    out = _finalize_ohlcv_df(raw_df)
+    out.attrs["symbol"] = code
+    out.attrs["source"] = "AkShare · 东方财富K线"
+    return out
+
+
+def _fetch_kline_sina_session(
+    code: str,
+    session: requests.Session,
+    bars: int = 95,
+    timeout: float = 3.5,
+) -> pd.DataFrame:
+    prefixed = to_market_prefixed_symbol(code)
+    url = "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
+    resp = session.get(
+        url,
+        params={"symbol": prefixed, "scale": "240", "ma": "no", "datalen": str(int(bars))},
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    if not isinstance(payload, list) or not payload:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+
+    raw_df = pd.DataFrame(payload).rename(columns={"day": "date"})
+    if "volume" in raw_df.columns:
+        # Sina volume unit is shares (股); convert to lots (手)
+        raw_df["volume"] = pd.to_numeric(raw_df["volume"], errors="coerce") / 100.0
+    raw_df["amount"] = pd.NA
+    raw_df["pct_chg"] = pd.NA
+    raw_df["turnover_pct"] = pd.NA
+    out = _finalize_ohlcv_df(raw_df)
+    out.attrs["symbol"] = code
+    out.attrs["source"] = "AkShare · 新浪财经K线"
+    return out
+
+
+def probe_fast_kline_sources(
+    session: requests.Session,
+    probe_code: str = "600519",
+    timeout: float = 2.8,
+) -> tuple[list[str], dict[str, str]]:
+    """Concurrently probe Tencent, Eastmoney, and Sina K-line endpoints; return fastest healthy order."""
+    probes = [
+        ("tencent", lambda: _fetch_kline_tx_session(probe_code, session, bars=5, timeout=timeout)),
+        ("eastmoney", lambda: _fetch_kline_em_session(probe_code, session, bars=5, timeout=timeout)),
+        ("sina", lambda: _fetch_kline_sina_session(probe_code, session, bars=5, timeout=timeout)),
+    ]
+    timings: list[tuple[float, str]] = []
+    status_map: dict[str, str] = {}
+
+    def _run_probe(name: str, fn: Callable[[], pd.DataFrame]) -> tuple[str, bool, float, str]:
+        t0 = time.monotonic()
+        try:
+            df = fn()
+            dt = time.monotonic() - t0
+            if df is not None and not df.empty:
+                return name, True, dt, f"OK ({dt * 1000:.0f}ms)"
+            return name, False, dt, "返回为空"
+        except Exception as exc:
+            dt = time.monotonic() - t0
+            return name, False, dt, f"{type(exc).__name__}"
+
+    executor = ThreadPoolExecutor(max_workers=3)
+    try:
+        futures = [executor.submit(_run_probe, name, fn) for name, fn in probes]
+        probe_deadline = time.monotonic() + float(timeout)
+        for fut in as_completed(futures, timeout=float(timeout)):
+            name, ok, dt, msg = fut.result()
+            status_map[name] = msg
+            if ok:
+                timings.append((dt, name))
+                # Once we already have a healthy fast source, cap remaining wait to 0.7s
+                if len(timings) >= 2 or (time.monotonic() + 0.7 > probe_deadline):
+                    break
+                probe_deadline = min(probe_deadline, time.monotonic() + 0.7)
+            if time.monotonic() >= probe_deadline:
+                break
+    except FutureTimeout:
+        pass
+    finally:
+        executor.shutdown(wait=False)
+
+    timings.sort(key=lambda x: x[0])
+    ordered = [name for _, name in timings]
+    for name, _ in probes:
+        status_map.setdefault(name, "Timeout")
+    return ordered, status_map
+
+
+def fetch_stock_kline_fast_session(
+    symbol: str,
+    session: requests.Session,
+    bars: int = 95,
+    adjust: str = "qfq",
+    timeout: float = 3.5,
+    sources: Sequence[str] | None = None,
+) -> pd.DataFrame:
+    """Multi-source pooled Keep-Alive online daily K-line fetcher with automatic failover.
+
+    Tries `sources` (default: tencent -> eastmoney -> sina) in order until a valid non-empty
+    OHLCV DataFrame is returned. Works seamlessly across both residential PCs and cloud containers.
+    """
+    code = normalize_a_share_code(symbol)
+    source_order = list(sources) if sources else ["tencent", "eastmoney", "sina"]
+    last_exc: Exception | None = None
+
+    for src in source_order:
+        try:
+            if src == "tencent":
+                df = _fetch_kline_tx_session(code, session, bars=bars, adjust=adjust, timeout=timeout)
+            elif src == "eastmoney":
+                df = _fetch_kline_em_session(code, session, bars=bars, adjust=adjust, timeout=timeout)
+            elif src == "sina":
+                df = _fetch_kline_sina_session(code, session, bars=bars, timeout=timeout)
+            else:
+                continue
+            if df is not None and not df.empty:
+                df.attrs["fast_source_key"] = src
+                return df
+        except Exception as exc:
+            last_exc = exc
+            continue
+
+    if last_exc is not None:
+        raise last_exc
+    return pd.DataFrame(columns=STANDARD_COLUMNS)
 
 
 def fetch_stock_daily(
@@ -1093,16 +1257,25 @@ def _run_with_bounded_timeout(fn: Callable[[], Any], timeout_sec: float) -> Any:
 
 @st.cache_data(ttl=300, show_spinner=False)
 def get_market_snapshot() -> pd.DataFrame:
-    """Fetch full A-share market snapshot online via AkShare with 5-minute memory cache.
+    """Fetch full A-share market snapshot online with 5-minute memory cache (~1.0s).
 
-    Prioritizes `akshare.stock_zh_a_spot_em()` and falls back cleanly to concurrent
-    AkShare online spot sources when Eastmoney push2 experiences rate-limits or timeouts.
-    Returns standardized cross-sectional columns including 60日涨跌幅, 年初至今涨跌幅, 量比,
-    换手率, 振幅, 市盈率, 市净率, and 总市值.
+    Prioritizes pooled Keep-Alive Tencent full A-share rank API (single-second load for 5,585+
+    stocks including 5D/10D/20D/60D/YTD returns, volume ratio, PB, and total market cap without
+    spawning zombie Eastmoney pagination threads on cloud containers), with seamless fallback to
+    `akshare.stock_zh_a_spot_em()`, `stock_zh_a_spot_tx()`, and `stock_zh_a_spot_sina()`.
     """
     errors: list[str] = []
 
-    # 1) Primary: akshare.stock_zh_a_spot_em() with hard 4.5s timeout ceiling
+    # 1) Primary fast & cloud-safe: pooled Keep-Alive Tencent full A-share spot (~1.0s for 5,585+ stocks)
+    try:
+        raw_tx = _fetch_spot_tx_concurrent()
+        df_tx = _standardize_spot_tx(raw_tx)
+        if not df_tx.empty:
+            return df_tx
+    except Exception as exc:
+        errors.append(f"腾讯并发快照异常: {type(exc).__name__}")
+
+    # 2) Online fallback: akshare.stock_zh_a_spot_em() with hard 6s timeout ceiling
     if hasattr(ak, "stock_zh_a_spot_em") and _is_em_available():
         ak_cfg = None
         old_timeout = None
@@ -1115,7 +1288,7 @@ def get_market_snapshot() -> pd.DataFrame:
             ak_cfg = None
 
         try:
-            raw_em = _run_with_bounded_timeout(ak.stock_zh_a_spot_em, timeout_sec=4.5)
+            raw_em = _run_with_bounded_timeout(ak.stock_zh_a_spot_em, timeout_sec=6.0)
             df_em = _standardize_spot_em(raw_em)
             if not df_em.empty:
                 return df_em
@@ -1125,15 +1298,6 @@ def get_market_snapshot() -> pd.DataFrame:
         finally:
             if ak_cfg is not None and old_timeout is not None:
                 ak_cfg.timeout = old_timeout
-
-    # 2) Fast online fallback: concurrent Tencent full A-share spot (~1.5s for 5,500+ stocks)
-    try:
-        raw_tx = _fetch_spot_tx_concurrent()
-        df_tx = _standardize_spot_tx(raw_tx)
-        if not df_tx.empty:
-            return df_tx
-    except Exception as exc:
-        errors.append(f"腾讯并发快照异常: {type(exc).__name__}")
 
     # 3) Standard AkShare fallback: stock_zh_a_spot_tx / stock_zh_a_spot_sina
     if hasattr(ak, "stock_zh_a_spot_tx"):
@@ -1162,9 +1326,10 @@ def get_market_snapshot() -> pd.DataFrame:
 # Online 30-Major-Industry Classification Mapping (TTL 24h, pure memory cache)
 # ---------------------------------------------------------------------------
 
-def _fetch_industry_mapping_em(max_workers: int = 8) -> tuple[pd.DataFrame, int]:
-    """Primary: fetch Eastmoney industry boards & constituents concurrently via AkShare."""
-    boards_df = _run_with_bounded_timeout(ak.stock_board_industry_name_em, timeout_sec=4.0)
+def _fetch_industry_mapping_em(max_workers: int = 8, max_seconds: float = 6.0) -> tuple[pd.DataFrame, int]:
+    """Primary: fetch Eastmoney industry boards & constituents concurrently with hard cloud deadline."""
+    deadline = time.monotonic() + float(max_seconds)
+    boards_df = _run_with_bounded_timeout(ak.stock_board_industry_name_em, timeout_sec=3.0)
     if boards_df is None or boards_df.empty:
         return pd.DataFrame(), 0
 
@@ -1179,6 +1344,8 @@ def _fetch_industry_mapping_em(max_workers: int = 8) -> tuple[pd.DataFrame, int]
         return pd.DataFrame(), 0
 
     def _fetch_one_em_board(b_code: str, b_name: str) -> list[dict[str, str]]:
+        if time.monotonic() >= deadline:
+            return []
         try:
             cons = ak.stock_board_industry_cons_em(symbol=b_code)
             if cons is None or cons.empty or "代码" not in cons.columns:
@@ -1195,13 +1362,25 @@ def _fetch_industry_mapping_em(max_workers: int = 8) -> tuple[pd.DataFrame, int]
 
     records: list[dict[str, str]] = []
     ok_boards = 0
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+    executor = ThreadPoolExecutor(max_workers=max_workers)
+    try:
         futures = [executor.submit(_fetch_one_em_board, c, n) for c, n in board_items]
-        for fut in as_completed(futures):
-            rows = fut.result()
-            if rows:
-                ok_boards += 1
-                records.extend(rows)
+        remaining = max(0.5, deadline - time.monotonic())
+        try:
+            for fut in as_completed(futures, timeout=remaining):
+                rows = fut.result()
+                if rows:
+                    ok_boards += 1
+                    records.extend(rows)
+                if time.monotonic() >= deadline:
+                    break
+        except FutureTimeout:
+            pass
+        finally:
+            for fut in futures:
+                fut.cancel()
+    finally:
+        executor.shutdown(wait=False)
 
     if not records:
         return pd.DataFrame(), 0
@@ -1286,10 +1465,11 @@ def _fetch_industry_mapping_sw_concurrent(max_workers: int = 10) -> tuple[pd.Dat
 def get_industry_mapping() -> pd.DataFrame:
     """Fetch online A-share -> 30-major-industry mapping table (24-hour memory cache).
 
-    - Primary: AkShare Eastmoney `stock_board_industry_name_em` + `stock_board_industry_cons_em`
-      accelerated via `ThreadPoolExecutor(max_workers=8)`.
-    - High-availability online fallback: AkShare Shenwan 31 Level-1 + Semiconductor Level-2
-      concurrent constituent loader via Tencent's Shenwan board endpoint (~2.3s for 5,200+ stocks).
+    - Primary: pooled Keep-Alive Shenwan 31 Level-1 + Semiconductor Level-2 concurrent
+      constituent loader (~0.8-1.5s for 5,220+ stocks, immune to Eastmoney 86-board rate-limits
+      on cloud containers).
+    - Online fallback: AkShare Eastmoney `stock_board_industry_name_em` +
+      `stock_board_industry_cons_em` via `ThreadPoolExecutor(max_workers=8)` with 6s deadline.
     - Guarantees strictly one primary major industry (within `STANDARD_INDUSTRIES_30`) per stock.
       Unmatched or newly listed stocks are left-joined into `"综合"` when merged with
       `get_market_snapshot()`.
@@ -1298,7 +1478,19 @@ def get_industry_mapping() -> pd.DataFrame:
     """
     errors: list[str] = []
 
-    # 1) Primary: Eastmoney AkShare industry boards (with fast timeout ceiling)
+    # 1) Primary fast & cloud-safe: Shenwan 31 L1 + Semiconductor L2 pooled concurrent fetch (~1.0s)
+    try:
+        sw_df, sw_boards = _fetch_industry_mapping_sw_concurrent(max_workers=8)
+        if len(sw_df) >= 2000:
+            sw_df.attrs["source"] = f"AkShare · 申万行业体系 ({sw_boards} 个板块合并至 30 大类)"
+            sw_df.attrs["board_count"] = sw_boards
+            sw_df.attrs["updated_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            return sw_df
+        errors.append(f"申万行业成分覆盖不足 ({len(sw_df)} 只)")
+    except Exception as exc:
+        errors.append(f"申万在线行业接口异常: {type(exc).__name__}")
+
+    # 2) Online fallback: Eastmoney AkShare industry boards (with hard 6s deadline)
     if (
         hasattr(ak, "stock_board_industry_name_em")
         and hasattr(ak, "stock_board_industry_cons_em")
@@ -1314,7 +1506,7 @@ def get_industry_mapping() -> pd.DataFrame:
         except Exception:
             ak_cfg = None
         try:
-            em_df, em_boards = _fetch_industry_mapping_em(max_workers=8)
+            em_df, em_boards = _fetch_industry_mapping_em(max_workers=8, max_seconds=6.0)
             if len(em_df) >= 2000:
                 em_df.attrs["source"] = f"AkShare · 东方财富行业板块 ({em_boards} 个细分合并至 30 大类)"
                 em_df.attrs["board_count"] = em_boards
@@ -1327,17 +1519,6 @@ def get_industry_mapping() -> pd.DataFrame:
         finally:
             if ak_cfg is not None and old_timeout is not None:
                 ak_cfg.timeout = old_timeout
-
-    # 2) High-availability online fallback: Shenwan 31 L1 + Semiconductor L2 concurrent fetch (~2.3s)
-    try:
-        sw_df, sw_boards = _fetch_industry_mapping_sw_concurrent(max_workers=8)
-        if not sw_df.empty:
-            sw_df.attrs["source"] = f"AkShare · 申万行业体系 ({sw_boards} 个板块合并至 30 大类)"
-            sw_df.attrs["board_count"] = sw_boards
-            sw_df.attrs["updated_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            return sw_df
-    except Exception as exc:
-        errors.append(f"申万在线行业接口异常: {type(exc).__name__}")
 
     # 3) Ultimate safe empty frame (Left Join in sector_engine will place all stocks cleanly into 综合)
     empty_df = pd.DataFrame(columns=["代码", "大类行业", "细分行业"])

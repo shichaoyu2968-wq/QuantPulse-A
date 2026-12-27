@@ -19,6 +19,7 @@ from data_loader import (
     get_current_streamlit_ctx,
     get_industry_mapping,
     get_market_snapshot,
+    probe_fast_kline_sources,
 )
 
 PATTERN_PULLBACK = "突破回踩不破位"
@@ -134,6 +135,17 @@ def coarse_filter_candidates(
         mask &= recent_alive.fillna(True)
 
     cand = df.loc[mask].copy()
+    # Cloud safety fallback: if strict snapshot filters yield too few rows (e.g. degraded columns),
+    # relax optional turnover/ret60 gates while preserving ST/limit-up exclusions.
+    if len(cand) < 40:
+        base_mask = price.notna() & (price > 2.0) & ~name_s.str.contains(r"ST|退", regex=True, na=False)
+        base_mask &= ~name_s.str.match(r"^(N|C)", na=False)
+        if exclude_bse:
+            base_mask &= ~code_s.str.startswith(("92", "8", "4"))
+        base_mask &= pct.notna() & (pct < limit_cap) & (pct > -8.0)
+        if amount.notna().any():
+            base_mask &= amount.fillna(0.0) >= 3e7
+        cand = df.loc[base_mask].copy()
     if cand.empty:
         return cand
 
@@ -546,11 +558,11 @@ def _execute_short_term_scan(
     max_candidates: int = 260,
     exclude_bse: bool = True,
     max_results: int = 120,
-    max_workers: int = 12,
-    max_scan_seconds: float = 18.0,
+    max_workers: int = 8,
+    max_scan_seconds: float = 20.0,
     on_progress: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Run ultra-fast 3-stage short-term scan using HTTP Keep-Alive pooling + hard cloud deadline."""
+    """Run ultra-fast 3-stage short-term scan with 3-source auto-probing & hard cloud deadline."""
     t_start = time.monotonic()
     today_key = datetime.date.today().isoformat()
 
@@ -577,33 +589,50 @@ def _execute_short_term_scan(
                 "pullback_count": 0,
                 "breakout_count": 0,
                 "partial_timeout": False,
+                "kline_source": "无候选标的",
+                "probe_status": {},
+                "sample_error": "",
             },
         }
 
     kline_store = _get_daily_kline_cache_store()
-    # Evict any prior-day cached K-lines
     for old_k in [k for k in list(kline_store.keys()) if k[0] != today_key]:
         kline_store.pop(old_k, None)
 
     cand_records = candidates_df.to_dict(orient="records")
     session = create_fast_http_session(pool_size=max(16, max_workers + 4))
-    deadline = time.monotonic() + float(max_scan_seconds)
 
-    def _scan_one(row_dict: dict[str, Any]) -> tuple[str, dict[str, Any] | None, pd.DataFrame | None, bool]:
+    # Dynamically probe Tencent / Eastmoney / Sina K-line endpoints (<1.5s) to route to the fastest healthy host
+    active_sources, probe_status = probe_fast_kline_sources(session=session, timeout=2.5)
+    source_order = active_sources if active_sources else ["tencent", "eastmoney", "sina"]
+    source_name_map = {"tencent": "腾讯急速K线", "eastmoney": "东方财富K线", "sina": "新浪财经K线"}
+    primary_source_label = " → ".join(source_name_map.get(s, s) for s in source_order)
+
+    deadline = time.monotonic() + float(max_scan_seconds)
+    sample_errors: list[str] = []
+
+    def _scan_one(row_dict: dict[str, Any]) -> tuple[str, dict[str, Any] | None, pd.DataFrame | None, bool, str]:
         code = str(row_dict["代码"])
         k_key = (today_key, code)
         k_df = kline_store.get(k_key)
         if k_df is None:
             if time.monotonic() >= deadline:
-                return code, None, None, False
+                return code, None, None, False, "deadline"
             try:
-                k_df = fetch_stock_kline_fast_session(symbol=code, session=session, bars=95, adjust="qfq", timeout=3.5)
+                k_df = fetch_stock_kline_fast_session(
+                    symbol=code,
+                    session=session,
+                    bars=95,
+                    adjust="qfq",
+                    timeout=3.5,
+                    sources=source_order,
+                )
                 if k_df is not None and not k_df.empty:
                     kline_store[k_key] = k_df
-            except Exception:
-                return code, None, None, False
+            except Exception as exc:
+                return code, None, None, False, f"{type(exc).__name__}: {str(exc)[:100]}"
         if k_df is None or k_df.empty:
-            return code, None, None, False
+            return code, None, None, False, "empty_kline"
         try:
             hit = analyze_stock_startup_pattern(
                 df=k_df,
@@ -611,9 +640,9 @@ def _execute_short_term_scan(
                 min_box_days=min_box_days,
                 vol_mult_threshold=vol_mult_threshold,
             )
-            return code, hit, (k_df.tail(90).reset_index(drop=True) if hit is not None else None), True
-        except Exception:
-            return code, None, None, False
+            return code, hit, (k_df.tail(90).reset_index(drop=True) if hit is not None else None), True, ""
+        except Exception as exc:
+            return code, None, None, False, f"analyze:{type(exc).__name__}"
 
     hits: list[dict[str, Any]] = []
     kline_map: dict[str, pd.DataFrame] = {}
@@ -638,10 +667,12 @@ def _execute_short_term_scan(
         remaining = max(1.0, deadline - time.monotonic())
         try:
             for fut in as_completed(futures, timeout=remaining):
-                c_code, hit, k_tail, ok_flag = fut.result()
+                c_code, hit, k_tail, ok_flag, err_txt = fut.result()
                 done_cnt += 1
                 if ok_flag:
                     scanned_ok += 1
+                elif err_txt and err_txt != "deadline" and len(sample_errors) < 3:
+                    sample_errors.append(f"{c_code}({err_txt})")
                 if hit is not None:
                     hits.append(hit)
                     if k_tail is not None:
@@ -705,6 +736,9 @@ def _execute_short_term_scan(
             "pullback_count": pullback_cnt,
             "breakout_count": breakout_cnt,
             "partial_timeout": partial_timeout,
+            "kline_source": primary_source_label,
+            "probe_status": probe_status,
+            "sample_error": "；".join(sample_errors),
             "snapshot_source": str(snapshot_df.attrs.get("source", "AkShare 全市场快照")),
         },
     }
