@@ -4722,7 +4722,7 @@ def render_short_term_page() -> None:
         with p3:
             max_candidates = st.slider(
                 "粗筛进入形态扫描的候选股数",
-                min_value=180,
+                min_value=120,
                 max_value=300,
                 value=260,
                 step=20,
@@ -4752,9 +4752,9 @@ def render_short_term_page() -> None:
         if total <= 0:
             return
         pct_ratio = min(1.0, done / total)
-        if done == 1 or done % 8 == 0 or done == total:
+        if done == 1 or done % 15 == 0 or done == total:
             progress_slot.progress(pct_ratio)
-            status_slot.caption(f"正在并发扫描近 90 日 K 线形态：{done} / {total} 只（当前：{cur_code}）...")
+            status_slot.caption(f"正在极速并发扫描近 90 日 K 线形态：{done} / {total} 只（当前：{cur_code}）...")
 
     try:
         scan_res = scan_short_term_opportunities(
@@ -4778,6 +4778,7 @@ def render_short_term_page() -> None:
     meta: dict[str, Any] = scan_res["meta"]
 
     # Overview banner + 4 KPI cards
+    elapsed_sec = float(meta.get("elapsed_sec", 0.0))
     st.markdown(
         f"""
         <div class="qp-quote-banner">
@@ -4785,12 +4786,16 @@ def render_short_term_page() -> None:
                 🔥 今日短期启动机会扫描（{html.escape(str(meta.get('scan_date', '--')))} · 命中 {meta['matched_total']} 只高潜力标的）
             </span>
             <span class="qp-quote-meta">
-                全市场 {meta['total_market']:,} 只 → 极速粗筛 {meta['coarse_candidates']} 只 → 90日形态校验 {meta['scanned_ok']} 只 ｜ 当日内存缓存秒开
+                全市场 {meta['total_market']:,} 只 → 精准粗筛 {meta['coarse_candidates']} 只 → 90日形态校验 {meta['scanned_ok']} 只 ｜ 耗时 {elapsed_sec:.1f}s ｜ 当日缓存秒开
             </span>
         </div>
         """,
         unsafe_allow_html=True,
     )
+    if meta.get("partial_timeout"):
+        st.warning(
+            f"当前云端网络响应偏慢，已在安全时限内完成 {meta['scanned_ok']}/{meta['coarse_candidates']} 只候选股校验并即时展示已命中结果；可点击「🔄 重新扫描今日机会」补全。"
+        )
 
     k1, k2, k3, k4 = st.columns(4)
     with k1:

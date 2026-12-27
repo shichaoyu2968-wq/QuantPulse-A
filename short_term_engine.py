@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, as_completed
 import datetime
 import math
+import time
 from typing import Any, Callable
 
 import numpy as np
@@ -13,8 +14,8 @@ import streamlit as st
 
 from data_loader import (
     _attach_streamlit_ctx,
-    attach_industry_to_snapshot,
-    fetch_stock_daily,
+    create_fast_http_session,
+    fetch_stock_kline_fast_session,
     get_current_streamlit_ctx,
     get_industry_mapping,
     get_market_snapshot,
@@ -79,15 +80,17 @@ def coarse_filter_candidates(
     min_turnover_pct: float = 1.5,
     max_turnover_pct: float = 20.0,
 ) -> pd.DataFrame:
-    """Vectorized coarse filter over all A-shares to pick 200-300 high-likelihood candidates.
+    """Vectorized coarse filter over all A-shares to select high-likelihood breakout/pullback candidates.
 
-    Filters out ST/delisting, suspended, BSE (optional), unbuyable limit-ups, illiquid names,
-    and severely overextended / collapsing stocks without making any per-stock K-line calls.
+    Leverages multi-horizon snapshot fields (5D / 10D / 20D / 60D returns, volume ratio, turnover)
+    to surgically surface stocks transitioning from flat consolidation into recent volume breakouts,
+    cutting Stage 2 K-line requests while boosting pattern hit rate.
     """
+    _ = industry_map_df  # Industry labels are merged concurrently onto matched hits to save latency
     if snapshot_df is None or snapshot_df.empty:
         return pd.DataFrame()
 
-    df = attach_industry_to_snapshot(snapshot_df, industry_map_df)
+    df = snapshot_df.drop_duplicates(subset=["代码"], keep="first").copy()
     code_s = df["代码"].astype(str)
     name_s = df["名称"].astype(str).str.upper()
 
@@ -96,7 +99,8 @@ def coarse_filter_candidates(
     amount = pd.to_numeric(df["成交额"], errors="coerce")
     turnover = pd.to_numeric(df["换手率"], errors="coerce") if "换手率" in df.columns else pd.Series(np.nan, index=df.index)
     amp = pd.to_numeric(df["振幅"], errors="coerce") if "振幅" in df.columns else pd.Series(np.nan, index=df.index)
-    vol_ratio = pd.to_numeric(df["量比"], errors="coerce") if "量比" in df.columns else pd.Series(np.nan, index=df.index)
+    ret5 = pd.to_numeric(df["5日涨跌幅"], errors="coerce") if "5日涨跌幅" in df.columns else pd.Series(np.nan, index=df.index)
+    ret10 = pd.to_numeric(df["10日涨跌幅"], errors="coerce") if "10日涨跌幅" in df.columns else pd.Series(np.nan, index=df.index)
     ret60 = pd.to_numeric(df["60日涨跌幅"], errors="coerce") if "60日涨跌幅" in df.columns else pd.Series(np.nan, index=df.index)
 
     # 1) Basic tradability & exclusion rules
@@ -107,10 +111,10 @@ def coarse_filter_candidates(
     if exclude_bse:
         mask &= ~code_s.str.startswith(("92", "8", "4"))
 
-    # Exclude unbuyable limit-up / one-line limit-up stocks
+    # Exclude unbuyable limit-up / one-line limit-up stocks and deep daily crashes
     is_20pct_board = code_s.str.startswith(("30", "68"))
     limit_cap = np.where(is_20pct_board, 19.65, 9.75)
-    mask &= pct.notna() & (pct < limit_cap) & (pct > -8.5)
+    mask &= pct.notna() & (pct < limit_cap) & (pct > -6.5)
     if amp.notna().any():
         one_line_up = (pct >= 9.4) & (amp <= 0.6)
         mask &= ~one_line_up.fillna(False)
@@ -119,33 +123,49 @@ def coarse_filter_candidates(
     if turnover.notna().any():
         mask &= turnover.notna() & (turnover >= min_turnover_pct) & (turnover <= max_turnover_pct)
 
-    # 3) Avoid severely overextended (>60%) or deep unilateral downtrends (<-25%) over 60D
+    # 3) Avoid severely overextended (>55%) or deep unilateral downtrends (<-20%) over 60D
     if ret60.notna().any():
-        mask &= ret60.isna() | ((ret60 >= -25.0) & (ret60 <= 55.0))
+        mask &= ret60.isna() | ((ret60 >= -20.0) & (ret60 <= 55.0))
+
+    # 4) Multi-horizon breakout pre-gate (free from snapshot!):
+    #    A stock that broke out in the last 1-8 days cannot be down heavily over both 5D & 10D
+    if ret10.notna().any() and ret5.notna().any():
+        recent_alive = (ret10 >= -2.5) | (ret5 >= -1.0) | (pct >= 1.5)
+        mask &= recent_alive.fillna(True)
 
     cand = df.loc[mask].copy()
     if cand.empty:
         return cand
 
-    # Rank filtered stocks to pick the top 200-300 most likely breakout / pullback setups
+    # Rank candidates by "prior sideways consolidation + recent breakout impulse + volume activity"
+    c_ret5 = pd.to_numeric(cand["5日涨跌幅"], errors="coerce") if "5日涨跌幅" in cand.columns else pd.Series(np.nan, index=cand.index)
+    c_ret10 = pd.to_numeric(cand["10日涨跌幅"], errors="coerce") if "10日涨跌幅" in cand.columns else pd.Series(np.nan, index=cand.index)
     c_ret60 = pd.to_numeric(cand["60日涨跌幅"], errors="coerce") if "60日涨跌幅" in cand.columns else pd.Series(5.0, index=cand.index)
     c_vr = pd.to_numeric(cand["量比"], errors="coerce") if "量比" in cand.columns else pd.Series(1.0, index=cand.index)
     c_pct = pd.to_numeric(cand["涨跌幅"], errors="coerce").fillna(0.0)
     c_amt = pd.to_numeric(cand["成交额"], errors="coerce").fillna(0.0)
 
-    # Favor sweet-spot 60D range (-12% to +32%) where consolidation -> breakout/pullback clusters
-    r60_sweet = (1.0 - ((c_ret60.fillna(8.0) - 10.0).abs() / 35.0)).clip(0.0, 1.0)
-    # Favor either active volume (fresh breakout) OR calm-to-active pullback (not dead, not crashing)
+    if c_ret10.notna().any():
+        # Prior ~50D move before the last 10 trading days: closer to 0% = tighter pre-breakout box!
+        prior_50d = (c_ret60.fillna(6.0) - c_ret10.fillna(0.0))
+        flat_base_score = (1.0 - (prior_50d.abs() / 36.0)).clip(0.0, 1.0)
+        # Recent 10D breakout impulse: sweet spot +2% ~ +24% (covers both fresh breakouts & pullbacks)
+        recent_breakout = (1.0 - ((c_ret10.fillna(0.0) - 11.0).abs() / 24.0)).clip(0.0, 1.0)
+        if c_ret5.notna().any():
+            r5_boost = (1.0 - ((c_ret5.fillna(0.0) - 6.0).abs() / 18.0)).clip(0.0, 1.0)
+            recent_breakout = 0.60 * recent_breakout + 0.40 * r5_boost
+    else:
+        flat_base_score = (1.0 - ((c_ret60.fillna(8.0) - 10.0).abs() / 35.0)).clip(0.0, 1.0)
+        recent_breakout = np.where(c_pct >= 0.0, 0.85, np.clip(0.75 + c_pct / 12.0, 0.2, 0.75))
+
     vr_priority = np.where(
-        c_vr.fillna(1.0) >= 1.25,
-        np.clip(c_vr.fillna(1.0) / 2.2, 0.5, 1.2),
-        np.where((c_pct >= -3.5) & (c_vr.fillna(1.0) >= 0.55), 0.72, 0.45),
+        c_vr.fillna(1.0) >= 1.2,
+        np.clip(c_vr.fillna(1.0) / 2.2, 0.55, 1.15),
+        np.where((c_pct >= -3.0) & (c_vr.fillna(1.0) >= 0.50), 0.75, 0.45),
     )
-    # Prefer mild-to-positive daily action (-3.5% ~ +8%) over deep red breakdowns
-    day_priority = np.where(c_pct >= 0.0, 0.85 + 0.15 * np.tanh(c_pct / 4.0), np.clip(0.80 + c_pct / 12.0, 0.2, 0.8))
     amt_rank = np.log1p(c_amt).rank(pct=True)
 
-    cand["_pre_rank"] = 0.35 * r60_sweet + 0.30 * vr_priority + 0.20 * day_priority + 0.15 * amt_rank
+    cand["_pre_rank"] = 0.35 * recent_breakout + 0.30 * flat_base_score + 0.23 * vr_priority + 0.12 * amt_rank
     cand = cand.sort_values("_pre_rank", ascending=False).head(max_candidates).drop(columns=["_pre_rank"]).reset_index(drop=True)
     return cand
 
@@ -503,8 +523,22 @@ def analyze_stock_startup_pattern(
 
 
 # ---------------------------------------------------------------------------
-# Daily Cached Orchestrator with Live Progress Support
+# Daily Cached Orchestrator with Keep-Alive Pooling & Cloud Timeout Guard
 # ---------------------------------------------------------------------------
+
+_DAILY_SCAN_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_DAILY_KLINE_CACHE: dict[tuple[str, str], pd.DataFrame] = {}
+
+
+def _get_daily_scan_cache_store() -> dict[tuple[Any, ...], dict[str, Any]]:
+    """Process-wide in-memory daily result cache (zero Streamlit replay conflicts)."""
+    return _DAILY_SCAN_CACHE
+
+
+def _get_daily_kline_cache_store() -> dict[tuple[str, str], pd.DataFrame]:
+    """Process-wide in-memory daily 95-day K-line cache (thread-safe dict, zero Streamlit calls in workers)."""
+    return _DAILY_KLINE_CACHE
+
 
 def _execute_short_term_scan(
     min_box_days: int = 20,
@@ -512,15 +546,17 @@ def _execute_short_term_scan(
     max_candidates: int = 260,
     exclude_bse: bool = True,
     max_results: int = 120,
-    max_workers: int = 6,
+    max_workers: int = 12,
+    max_scan_seconds: float = 18.0,
     on_progress: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Run full 3-stage short-term opportunity scan with concurrent K-line fetching."""
+    """Run ultra-fast 3-stage short-term scan using HTTP Keep-Alive pooling + hard cloud deadline."""
+    t_start = time.monotonic()
+    today_key = datetime.date.today().isoformat()
+
     snapshot_df = get_market_snapshot()
-    industry_map_df = get_industry_mapping()
     candidates_df = coarse_filter_candidates(
         snapshot_df=snapshot_df,
-        industry_map_df=industry_map_df,
         max_candidates=max_candidates,
         exclude_bse=exclude_bse,
     )
@@ -531,25 +567,44 @@ def _execute_short_term_scan(
             "results_df": pd.DataFrame(),
             "kline_map": {},
             "meta": {
-                "scan_date": datetime.date.today().isoformat(),
+                "scan_date": today_key,
+                "updated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "elapsed_sec": round(time.monotonic() - t_start, 2),
                 "total_market": int(len(snapshot_df)),
                 "coarse_candidates": 0,
                 "scanned_ok": 0,
                 "matched_total": 0,
                 "pullback_count": 0,
                 "breakout_count": 0,
+                "partial_timeout": False,
             },
         }
 
-    ctx = get_current_streamlit_ctx()
-    today_key = datetime.date.today().isoformat()
+    kline_store = _get_daily_kline_cache_store()
+    # Evict any prior-day cached K-lines
+    for old_k in [k for k in list(kline_store.keys()) if k[0] != today_key]:
+        kline_store.pop(old_k, None)
+
     cand_records = candidates_df.to_dict(orient="records")
+    session = create_fast_http_session(pool_size=max(16, max_workers + 4))
+    deadline = time.monotonic() + float(max_scan_seconds)
 
     def _scan_one(row_dict: dict[str, Any]) -> tuple[str, dict[str, Any] | None, pd.DataFrame | None, bool]:
-        _attach_streamlit_ctx(ctx)
         code = str(row_dict["代码"])
+        k_key = (today_key, code)
+        k_df = kline_store.get(k_key)
+        if k_df is None:
+            if time.monotonic() >= deadline:
+                return code, None, None, False
+            try:
+                k_df = fetch_stock_kline_fast_session(symbol=code, session=session, bars=95, adjust="qfq", timeout=3.5)
+                if k_df is not None and not k_df.empty:
+                    kline_store[k_key] = k_df
+            except Exception:
+                return code, None, None, False
+        if k_df is None or k_df.empty:
+            return code, None, None, False
         try:
-            k_df = _fetch_short_term_kline_daily_cached(code=code, trade_day_key=today_key)
             hit = analyze_stock_startup_pattern(
                 df=k_df,
                 meta_row=row_dict,
@@ -564,23 +619,62 @@ def _execute_short_term_scan(
     kline_map: dict[str, pd.DataFrame] = {}
     scanned_ok = 0
     done_cnt = 0
+    partial_timeout = False
+
+    # Load 30-sector industry map concurrently with K-line scan (shares Streamlit cache cleanly)
+    ctx = get_current_streamlit_ctx()
+
+    def _load_ind_map() -> pd.DataFrame:
+        _attach_streamlit_ctx(ctx)
+        return get_industry_mapping()
+
+    ind_executor = ThreadPoolExecutor(max_workers=1)
+    ind_future = ind_executor.submit(_load_ind_map)
 
     worker_cnt = min(max(1, int(max_workers)), total_cands)
-    with ThreadPoolExecutor(max_workers=worker_cnt) as executor:
+    executor = ThreadPoolExecutor(max_workers=worker_cnt)
+    try:
         futures = [executor.submit(_scan_one, rec) for rec in cand_records]
-        for fut in as_completed(futures):
-            c_code, hit, k_tail, ok_flag = fut.result()
-            done_cnt += 1
-            if ok_flag:
-                scanned_ok += 1
-            if hit is not None:
-                hits.append(hit)
-                if k_tail is not None:
-                    kline_map[c_code] = k_tail
-            if on_progress is not None:
-                on_progress(done_cnt, total_cands, c_code)
+        remaining = max(1.0, deadline - time.monotonic())
+        try:
+            for fut in as_completed(futures, timeout=remaining):
+                c_code, hit, k_tail, ok_flag = fut.result()
+                done_cnt += 1
+                if ok_flag:
+                    scanned_ok += 1
+                if hit is not None:
+                    hits.append(hit)
+                    if k_tail is not None:
+                        kline_map[c_code] = k_tail
+                if on_progress is not None:
+                    on_progress(done_cnt, total_cands, c_code)
+                if time.monotonic() >= deadline:
+                    partial_timeout = done_cnt < total_cands
+                    break
+        except FutureTimeout:
+            partial_timeout = True
+        finally:
+            for fut in futures:
+                fut.cancel()
+    finally:
+        executor.shutdown(wait=False)
+        session.close()
+
+    # Best-effort industry label lookup (bounded to 2.5s max so it never blocks)
+    code_to_industry: dict[str, str] = {}
+    try:
+        ind_df = ind_future.result(timeout=2.5)
+        if ind_df is not None and not ind_df.empty and {"代码", "大类行业"}.issubset(ind_df.columns):
+            code_to_industry = dict(zip(ind_df["代码"].astype(str), ind_df["大类行业"].astype(str)))
+    except Exception:
+        pass
+    finally:
+        ind_executor.shutdown(wait=False)
 
     if hits:
+        for h in hits:
+            h["所属行业"] = code_to_industry.get(str(h["代码"]), "综合")
+
         res_df = (
             pd.DataFrame(hits)
             .sort_values(by=["启动信号评分", "突破分", "蓄势分"], ascending=[False, False, False])
@@ -601,30 +695,19 @@ def _execute_short_term_scan(
         "results_df": res_df,
         "kline_map": kline_map,
         "meta": {
-            "scan_date": datetime.date.today().isoformat(),
+            "scan_date": today_key,
             "updated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "elapsed_sec": round(time.monotonic() - t_start, 2),
             "total_market": int(len(snapshot_df)),
             "coarse_candidates": int(total_cands),
             "scanned_ok": int(scanned_ok),
             "matched_total": int(len(res_df)),
             "pullback_count": pullback_cnt,
             "breakout_count": breakout_cnt,
+            "partial_timeout": partial_timeout,
             "snapshot_source": str(snapshot_df.attrs.get("source", "AkShare 全市场快照")),
         },
     }
-
-
-@st.cache_resource(show_spinner=False)
-def _get_daily_scan_cache_store() -> dict[tuple[Any, ...], dict[str, Any]]:
-    """Process-wide in-memory daily cache store (avoids Streamlit element replay conflicts)."""
-    return {}
-
-
-@st.cache_data(ttl=86400, show_spinner=False)
-def _fetch_short_term_kline_daily_cached(code: str, trade_day_key: str) -> pd.DataFrame:
-    """Daily in-memory cached 155-day qfq K-line per stock (pure data, zero UI calls)."""
-    _ = trade_day_key
-    return fetch_stock_daily(symbol=code, days=155, adjust="qfq")
 
 
 def _make_scan_cache_key(
@@ -650,12 +733,7 @@ def scan_short_term_opportunities(
     exclude_bse: bool = True,
     on_progress: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Public entrypoint: daily auto-updating short-term K-line pattern screener.
-
-    Uses pure `@st.cache_data(ttl=86400)` for per-stock daily K-lines plus a daily-keyed
-    in-memory result store so live progress bars work cleanly without Streamlit replay errors
-    and same-day revisits or filter switches return instantaneously.
-    """
+    """Public entrypoint: daily auto-updating short-term K-line pattern screener."""
     today_key = datetime.date.today().isoformat()
     cache_key = _make_scan_cache_key(
         trade_day_key=today_key,
@@ -665,8 +743,7 @@ def scan_short_term_opportunities(
         exclude_bse=exclude_bse,
     )
     store = _get_daily_scan_cache_store()
-    # Evict any stale entries from prior calendar days automatically
-    for old_k in [k for k in store if k[0] != today_key]:
+    for old_k in [k for k in list(store.keys()) if k[0] != today_key]:
         store.pop(old_k, None)
 
     if cache_key in store:
@@ -679,11 +756,13 @@ def scan_short_term_opportunities(
         exclude_bse=bool(exclude_bse),
         on_progress=on_progress,
     )
-    store[cache_key] = result
+    # Only cache complete runs (or runs that found matches) so transient network hiccups can recover
+    if (not result["meta"].get("partial_timeout")) or result["meta"].get("matched_total", 0) > 0:
+        store[cache_key] = result
     return result
 
 
 def clear_short_term_cache() -> None:
-    """Clear daily short-term scan cache on manual re-scan."""
+    """Clear daily short-term scan & K-line caches on manual re-scan."""
     _get_daily_scan_cache_store().clear()
-    _fetch_short_term_kline_daily_cached.clear()
+    _get_daily_kline_cache_store().clear()
