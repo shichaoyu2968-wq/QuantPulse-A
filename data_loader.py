@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, as_completed
 import datetime
 import json
 import math
@@ -72,7 +72,350 @@ SNAPSHOT_COLUMNS = [
     "成交额",
     "换手率",
     "市盈率",
+    "市净率",
+    "量比",
+    "振幅",
+    "60日涨跌幅",
+    "年初至今涨跌幅",
+    "总市值",
 ]
+
+# 30 standardized major A-share industries (aligned with Shenwan Level-1 system)
+STANDARD_INDUSTRIES_30: list[str] = [
+    "电子",
+    "半导体与通信",
+    "计算机",
+    "电力设备与新能源",
+    "医药生物",
+    "食品饮料",
+    "银行",
+    "非银金融",
+    "汽车",
+    "机械设备",
+    "基础化工",
+    "有色金属",
+    "公用事业",
+    "交通运输",
+    "国防军工",
+    "传媒",
+    "建筑装饰",
+    "房地产",
+    "家用电器",
+    "煤炭",
+    "石油石化",
+    "钢铁",
+    "农林牧渔",
+    "商贸零售",
+    "社会服务",
+    "轻工制造",
+    "纺织服饰",
+    "建筑材料",
+    "环保",
+    "综合",
+]
+
+# Comprehensive mapping dictionary merging Eastmoney & Shenwan sub-industries into 30 major sectors
+INDUSTRY_MERGE_MAP: dict[str, str] = {
+    # --- 1. 电子 ---
+    "电子": "电子",
+    "消费电子": "电子",
+    "光学光电子": "电子",
+    "电子元件": "电子",
+    "电子化学品": "电子",
+    "其他电子": "电子",
+    "元件": "电子",
+    # --- 2. 半导体与通信 ---
+    "半导体与通信": "半导体与通信",
+    "半导体": "半导体与通信",
+    "通信": "半导体与通信",
+    "通信设备": "半导体与通信",
+    "通信服务": "半导体与通信",
+    # --- 3. 计算机 ---
+    "计算机": "计算机",
+    "计算机设备": "计算机",
+    "软件开发": "计算机",
+    "互联网服务": "计算机",
+    "IT服务": "计算机",
+    # --- 4. 电力设备与新能源 ---
+    "电力设备与新能源": "电力设备与新能源",
+    "电力设备": "电力设备与新能源",
+    "电池": "电力设备与新能源",
+    "光伏设备": "电力设备与新能源",
+    "风电设备": "电力设备与新能源",
+    "电网设备": "电力设备与新能源",
+    "电源设备": "电力设备与新能源",
+    "电机": "电力设备与新能源",
+    "其他电源设备": "电力设备与新能源",
+    # --- 5. 医药生物 ---
+    "医药生物": "医药生物",
+    "化学制药": "医药生物",
+    "中药": "医药生物",
+    "生物制品": "医药生物",
+    "医疗器械": "医药生物",
+    "医疗服务": "医药生物",
+    "医药商业": "医药生物",
+    # --- 6. 食品饮料 ---
+    "食品饮料": "食品饮料",
+    "酿酒行业": "食品饮料",
+    "白酒": "食品饮料",
+    "饮料乳品": "食品饮料",
+    "食品加工": "食品饮料",
+    "调味发酵品": "食品饮料",
+    "休闲食品": "食品饮料",
+    # --- 7. 银行 ---
+    "银行": "银行",
+    # --- 8. 非银金融 ---
+    "非银金融": "非银金融",
+    "证券": "非银金融",
+    "保险": "非银金融",
+    "多元金融": "非银金融",
+    # --- 9. 汽车 ---
+    "汽车": "汽车",
+    "汽车整车": "汽车",
+    "汽车零部件": "汽车",
+    "汽车服务": "汽车",
+    "摩托车及其他": "汽车",
+    # --- 10. 机械设备 ---
+    "机械设备": "机械设备",
+    "通用设备": "机械设备",
+    "专用设备": "机械设备",
+    "工程机械": "机械设备",
+    "仪器仪表": "机械设备",
+    "自动化设备": "机械设备",
+    "轨交设备": "机械设备",
+    "交运设备": "机械设备",
+    # --- 11. 基础化工 ---
+    "基础化工": "基础化工",
+    "化学原料": "基础化工",
+    "化学制品": "基础化工",
+    "化学纤维": "基础化工",
+    "塑料制品": "基础化工",
+    "橡胶制品": "基础化工",
+    "化肥行业": "基础化工",
+    "农化制品": "基础化工",
+    "农药兽药": "基础化工",
+    "非金属材料": "基础化工",
+    # --- 12. 有色金属 ---
+    "有色金属": "有色金属",
+    "贵金属": "有色金属",
+    "小金属": "有色金属",
+    "工业金属": "有色金属",
+    "能源金属": "有色金属",
+    "金属新材料": "有色金属",
+    # --- 13. 公用事业 ---
+    "公用事业": "公用事业",
+    "电力行业": "公用事业",
+    "电力": "公用事业",
+    "燃气": "公用事业",
+    # --- 14. 交通运输 ---
+    "交通运输": "交通运输",
+    "航运港口": "交通运输",
+    "航空机场": "交通运输",
+    "物流行业": "交通运输",
+    "物流": "交通运输",
+    "铁路公路": "交通运输",
+    "铁路运输": "交通运输",
+    "公路铁路运输": "交通运输",
+    # --- 15. 国防军工 ---
+    "国防军工": "国防军工",
+    "航天航空": "国防军工",
+    "航空装备": "国防军工",
+    "航天装备": "国防军工",
+    "航海装备": "国防军工",
+    "船舶制造": "国防军工",
+    "地面兵装": "国防军工",
+    "军工电子": "国防军工",
+    # --- 16. 传媒 ---
+    "传媒": "传媒",
+    "文化传媒": "传媒",
+    "游戏": "传媒",
+    "影视院线": "传媒",
+    "广告营销": "传媒",
+    "出版": "传媒",
+    "电视广播": "传媒",
+    "数字媒体": "传媒",
+    # --- 17. 建筑装饰 ---
+    "建筑装饰": "建筑装饰",
+    "工程建设": "建筑装饰",
+    "工程咨询服务": "建筑装饰",
+    "装修装饰": "建筑装饰",
+    "专业工程": "建筑装饰",
+    "基础建设": "建筑装饰",
+    "房屋建设": "建筑装饰",
+    # --- 18. 房地产 ---
+    "房地产": "房地产",
+    "房地产开发": "房地产",
+    "房地产服务": "房地产",
+    # --- 19. 家用电器 ---
+    "家用电器": "家用电器",
+    "家电行业": "家用电器",
+    "白色家电": "家用电器",
+    "黑色家电": "家用电器",
+    "小家电": "家用电器",
+    "厨卫电器": "家用电器",
+    "照明设备": "家用电器",
+    "家电零部件": "家用电器",
+    # --- 20. 煤炭 ---
+    "煤炭": "煤炭",
+    "煤炭行业": "煤炭",
+    "煤炭开采": "煤炭",
+    "焦炭": "煤炭",
+    # --- 21. 石油石化 ---
+    "石油石化": "石油石化",
+    "石油行业": "石油石化",
+    "采掘行业": "石油石化",
+    "油服工程": "石油石化",
+    "油气开采": "石油石化",
+    "炼化及贸易": "石油石化",
+    # --- 22. 钢铁 ---
+    "钢铁": "钢铁",
+    "钢铁行业": "钢铁",
+    "普钢": "钢铁",
+    "特钢": "钢铁",
+    "冶钢原料": "钢铁",
+    # --- 23. 农林牧渔 ---
+    "农林牧渔": "农林牧渔",
+    "农牧饲渔": "农林牧渔",
+    "种植业": "农林牧渔",
+    "种植业与林业": "农林牧渔",
+    "养殖业": "农林牧渔",
+    "饲料": "农林牧渔",
+    "农产品加工": "农林牧渔",
+    "渔业": "农林牧渔",
+    "动物保健": "农林牧渔",
+    # --- 24. 商贸零售 ---
+    "商贸零售": "商贸零售",
+    "商业百货": "商贸零售",
+    "一般零售": "商贸零售",
+    "贸易行业": "商贸零售",
+    "贸易": "商贸零售",
+    "互联网电商": "商贸零售",
+    "旅游零售": "商贸零售",
+    # --- 25. 社会服务 ---
+    "社会服务": "社会服务",
+    "美容护理": "社会服务",
+    "旅游酒店": "社会服务",
+    "旅游及景区": "社会服务",
+    "酒店餐饮": "社会服务",
+    "教育": "社会服务",
+    "专业服务": "社会服务",
+    "体育": "社会服务",
+    # --- 26. 轻工制造 ---
+    "轻工制造": "轻工制造",
+    "造纸印刷": "轻工制造",
+    "造纸": "轻工制造",
+    "包装印刷": "轻工制造",
+    "包装材料": "轻工制造",
+    "家居用品": "轻工制造",
+    "家用轻工": "轻工制造",
+    "文娱用品": "轻工制造",
+    "珠宝首饰": "轻工制造",
+    # --- 27. 纺织服饰 ---
+    "纺织服饰": "纺织服饰",
+    "纺织服装": "纺织服饰",
+    "服装家纺": "纺织服饰",
+    "纺织制造": "纺织服饰",
+    "饰品": "纺织服饰",
+    # --- 28. 建筑材料 ---
+    "建筑材料": "建筑材料",
+    "水泥建材": "建筑材料",
+    "水泥": "建筑材料",
+    "玻璃玻纤": "建筑材料",
+    "装修建材": "建筑材料",
+    # --- 29. 环保 ---
+    "环保": "环保",
+    "环保行业": "环保",
+    "环境治理": "环保",
+    "环保设备": "环保",
+    # --- 30. 综合 ---
+    "综合": "综合",
+    "综合行业": "综合",
+}
+
+_STANDARD_INDUSTRY_SET: frozenset[str] = frozenset(STANDARD_INDUSTRIES_30)
+
+# Shenwan 2021 Level-1 (31 codes) + Level-2 Semiconductor (801081) for high-availability fallback
+_SHENWAN_BOARD_CATALOG: list[tuple[str, str]] = [
+    ("801081", "半导体"),  # Priority override before 801080 电子 -> splits cleanly into 半导体与通信 vs 电子
+    ("801010", "农林牧渔"),
+    ("801030", "基础化工"),
+    ("801040", "钢铁"),
+    ("801050", "有色金属"),
+    ("801080", "电子"),
+    ("801880", "汽车"),
+    ("801110", "家用电器"),
+    ("801120", "食品饮料"),
+    ("801130", "纺织服饰"),
+    ("801140", "轻工制造"),
+    ("801150", "医药生物"),
+    ("801160", "公用事业"),
+    ("801170", "交通运输"),
+    ("801180", "房地产"),
+    ("801200", "商贸零售"),
+    ("801210", "社会服务"),
+    ("801780", "银行"),
+    ("801790", "非银金融"),
+    ("801230", "综合"),
+    ("801710", "建筑材料"),
+    ("801720", "建筑装饰"),
+    ("801730", "电力设备"),
+    ("801890", "机械设备"),
+    ("801740", "国防军工"),
+    ("801750", "计算机"),
+    ("801760", "传媒"),
+    ("801770", "通信"),
+    ("801950", "煤炭"),
+    ("801960", "石油石化"),
+    ("801970", "环保"),
+    ("801980", "美容护理"),
+]
+
+_INDUSTRY_KEYWORD_RULES: list[tuple[tuple[str, ...], str]] = [
+    (("半导体", "芯片", "集成电路", "通信", "电信", "光模块"), "半导体与通信"),
+    (("电子", "光学", "光电", "面板", "消费电子", "元件"), "电子"),
+    (("计算机", "软件", "互联网", "信息服务", "数据"), "计算机"),
+    (("光伏", "风电", "电池", "储能", "电网", "电源", "电机", "电力设备", "新能源"), "电力设备与新能源"),
+    (("医药", "制药", "中药", "生物", "医疗", "医院", "诊断"), "医药生物"),
+    (("食品", "饮料", "白酒", "酿酒", "乳品", "调味"), "食品饮料"),
+    (("银行",), "银行"),
+    (("证券", "保险", "信托", "期货", "金融"), "非银金融"),
+    (("汽车", "整车", "汽配", "摩托"), "汽车"),
+    (("机械", "设备", "仪器", "仪表", "机器人", "自动化", "轨交"), "机械设备"),
+    (("化工", "化学", "塑料", "橡胶", "化肥", "农药", "化纤", "非金属"), "基础化工"),
+    (("有色", "金属", "黄金", "贵金属", "锂", "稀土", "铜", "铝"), "有色金属"),
+    (("电力", "水务", "燃气", "供热", "公用"), "公用事业"),
+    (("航运", "港口", "航空", "机场", "物流", "快递", "铁路", "公路", "高速", "交通"), "交通运输"),
+    (("军工", "航天", "船舶", "兵装", "国防"), "国防军工"),
+    (("传媒", "游戏", "影视", "出版", "广告", "广电", "院线"), "传媒"),
+    (("建筑", "工程", "装饰", "基建", "园林"), "建筑装饰"),
+    (("地产", "物业", "园区"), "房地产"),
+    (("家电", "电器", "照明", "厨卫"), "家用电器"),
+    (("煤炭", "焦炭", "煤化工"), "煤炭"),
+    (("石油", "石化", "油气", "油服", "采掘", "炼化"), "石油石化"),
+    (("钢铁", "特钢", "普钢", "冶金"), "钢铁"),
+    (("农", "林", "牧", "渔", "养殖", "种植", "饲料", "种业"), "农林牧渔"),
+    (("商贸", "零售", "百货", "超市", "贸易", "电商"), "商贸零售"),
+    (("旅游", "酒店", "餐饮", "教育", "美容", "护理", "体育", "服务"), "社会服务"),
+    (("轻工", "造纸", "印刷", "包装", "家居", "家具", "文娱", "珠宝"), "轻工制造"),
+    (("纺织", "服装", "服饰", "家纺", "鞋", "饰品"), "纺织服饰"),
+    (("建材", "水泥", "玻璃", "玻纤", "管材", "耐火"), "建筑材料"),
+    (("环保", "环境", "固废", "污水"), "环保"),
+]
+
+
+def map_sub_industry_to_major(raw_name: str) -> str:
+    """Map any Eastmoney / Shenwan sub-industry name to one of the 30 standard major industries."""
+    cleaned = re.sub(r"[ⅠⅡⅢⅣ]+$", "", str(raw_name or "").strip())
+    if not cleaned:
+        return "综合"
+    if cleaned in INDUSTRY_MERGE_MAP:
+        return INDUSTRY_MERGE_MAP[cleaned]
+    if cleaned in _STANDARD_INDUSTRY_SET:
+        return cleaned
+    for keywords, target in _INDUSTRY_KEYWORD_RULES:
+        if any(kw in cleaned for kw in keywords):
+            return target
+    return "综合"
 
 STANDARD_COLUMNS = [
     "date",
@@ -479,7 +822,20 @@ def _finalize_snapshot_df(df: pd.DataFrame, source_label: str) -> pd.DataFrame:
     # Strip internal spaces in exchange stock names (e.g. "五 粮 液" -> "五粮液") for smooth fuzzy search
     out["名称"] = out["名称"].astype(str).str.replace(r"\s+", "", regex=True)
 
-    for col in ("最新价", "涨跌幅", "涨跌额", "成交额", "换手率", "市盈率"):
+    for col in (
+        "最新价",
+        "涨跌幅",
+        "涨跌额",
+        "成交额",
+        "换手率",
+        "市盈率",
+        "市净率",
+        "量比",
+        "振幅",
+        "60日涨跌幅",
+        "年初至今涨跌幅",
+        "总市值",
+    ):
         out[col] = pd.to_numeric(out[col], errors="coerce")
 
     out = (
@@ -511,11 +867,20 @@ def _standardize_spot_tx(df: pd.DataFrame) -> pd.DataFrame:
             "turnover": "成交额",
             "hsl": "换手率",
             "pe_ttm": "市盈率",
+            "pn": "市净率",
+            "lb": "量比",
+            "zf": "振幅",
+            "zdf_d60": "60日涨跌幅",
+            "zdf_y": "年初至今涨跌幅",
+            "zsz": "总市值",
         }
     ).copy()
-    # Tencent spot API reports turnover in 10,000 CNY (万元); convert to CNY (元)
+    # Tencent spot API reports turnover in 10,000 CNY (万元) and total market cap in 100M CNY (亿元);
+    # normalize both to CNY (元) to align strictly with Eastmoney stock_zh_a_spot_em units.
     if "成交额" in out.columns:
         out["成交额"] = pd.to_numeric(out["成交额"], errors="coerce") * 10000.0
+    if "总市值" in out.columns:
+        out["总市值"] = pd.to_numeric(out["总市值"], errors="coerce") * 1e8
     return _finalize_snapshot_df(out, "AkShare · 腾讯全市场快照")
 
 
@@ -638,17 +1003,28 @@ def get_stock_list() -> pd.DataFrame:
     raise RuntimeError(f"无法在线获取全 A 股代码名称列表（{detail}）。")
 
 
+def _run_with_bounded_timeout(fn: Callable[[], Any], timeout_sec: float) -> Any:
+    """Execute a blocking network probe with a hard wall-clock ceiling so slow TLS retries never stall UI."""
+    executor = ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(fn)
+    try:
+        return future.result(timeout=timeout_sec)
+    finally:
+        executor.shutdown(wait=False)
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def get_market_snapshot() -> pd.DataFrame:
     """Fetch full A-share market snapshot online via AkShare with 5-minute memory cache.
 
     Prioritizes `akshare.stock_zh_a_spot_em()` and falls back cleanly to concurrent
     AkShare online spot sources when Eastmoney push2 experiences rate-limits or timeouts.
-    Returns columns: 代码, 名称, 最新价, 涨跌幅, 涨跌额, 成交额, 换手率, 市盈率, 搜索标签.
+    Returns standardized cross-sectional columns including 60日涨跌幅, 年初至今涨跌幅, 量比,
+    换手率, 振幅, 市盈率, 市净率, and 总市值.
     """
     errors: list[str] = []
 
-    # 1) Primary: akshare.stock_zh_a_spot_em() with bounded fast timeout
+    # 1) Primary: akshare.stock_zh_a_spot_em() with hard 4.5s timeout ceiling
     if hasattr(ak, "stock_zh_a_spot_em") and _is_em_available():
         ak_cfg = None
         old_timeout = None
@@ -661,7 +1037,7 @@ def get_market_snapshot() -> pd.DataFrame:
             ak_cfg = None
 
         try:
-            raw_em = ak.stock_zh_a_spot_em()
+            raw_em = _run_with_bounded_timeout(ak.stock_zh_a_spot_em, timeout_sec=4.5)
             df_em = _standardize_spot_em(raw_em)
             if not df_em.empty:
                 return df_em
@@ -702,6 +1078,242 @@ def get_market_snapshot() -> pd.DataFrame:
 
     detail = "；".join(errors) if errors else "接口返回为空"
     raise RuntimeError(f"无法在线拉取全 A 股行情快照（{detail}），请检查网络后点击刷新重试。")
+
+
+# ---------------------------------------------------------------------------
+# Online 30-Major-Industry Classification Mapping (TTL 24h, pure memory cache)
+# ---------------------------------------------------------------------------
+
+def _fetch_industry_mapping_em(max_workers: int = 8) -> tuple[pd.DataFrame, int]:
+    """Primary: fetch Eastmoney industry boards & constituents concurrently via AkShare."""
+    boards_df = _run_with_bounded_timeout(ak.stock_board_industry_name_em, timeout_sec=4.0)
+    if boards_df is None or boards_df.empty:
+        return pd.DataFrame(), 0
+
+    name_col = "板块名称" if "板块名称" in boards_df.columns else boards_df.columns[1]
+    code_col = "板块代码" if "板块代码" in boards_df.columns else name_col
+    board_items: list[tuple[str, str]] = [
+        (str(b_code).strip(), str(b_name).strip())
+        for b_code, b_name in zip(boards_df[code_col], boards_df[name_col])
+        if str(b_name).strip()
+    ]
+    if not board_items:
+        return pd.DataFrame(), 0
+
+    def _fetch_one_em_board(b_code: str, b_name: str) -> list[dict[str, str]]:
+        try:
+            cons = ak.stock_board_industry_cons_em(symbol=b_code)
+            if cons is None or cons.empty or "代码" not in cons.columns:
+                return []
+            major = map_sub_industry_to_major(b_name)
+            codes = _normalize_code_series(cons["代码"])
+            return [
+                {"代码": c, "大类行业": major, "细分行业": b_name}
+                for c in codes.tolist()
+                if re.fullmatch(r"\d{6}", c)
+            ]
+        except Exception:
+            return []
+
+    records: list[dict[str, str]] = []
+    ok_boards = 0
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(_fetch_one_em_board, c, n) for c, n in board_items]
+        for fut in as_completed(futures):
+            rows = fut.result()
+            if rows:
+                ok_boards += 1
+                records.extend(rows)
+
+    if not records:
+        return pd.DataFrame(), 0
+    df = pd.DataFrame(records).drop_duplicates(subset=["代码"], keep="first").reset_index(drop=True)
+    return df, ok_boards
+
+
+def _fetch_industry_mapping_sw_concurrent(max_workers: int = 8) -> tuple[pd.DataFrame, int]:
+    """High-availability online fallback: fetch all 31 Shenwan L1 + Semiconductor L2 boards concurrently (~2.3s)."""
+    from akshare.utils import http as ak_http
+
+    url = "https://proxy.finance.qq.com/cgi/cgi-bin/rank/hs/getBoardRankList"
+    page_size = 200
+
+    # Ordered board catalog; index preserves priority so 801081 半导体 takes precedence over 801080 电子
+    catalog = list(_SHENWAN_BOARD_CATALOG)
+
+    def _fetch_one_sw_board(priority_idx: int, sw_code: str, sw_name: str) -> tuple[int, str, list[str]]:
+        board_code = f"pt01{sw_code}"
+        base_params = {
+            "_appver": "11.17.0",
+            "board_code": board_code,
+            "sort_type": "price",
+            "direct": "down",
+            "count": str(page_size),
+        }
+        try:
+            r0 = ak_http.get(url, params={**base_params, "offset": "0"}, timeout=5)
+            j0 = r0.json()
+            data0 = j0.get("data") or {}
+            total = int(data0.get("total", 0))
+            items = list(data0.get("rank_list") or [])
+            total_pages = math.ceil(total / page_size)
+            for page_idx in range(1, total_pages):
+                rp = ak_http.get(
+                    url,
+                    params={**base_params, "offset": str(page_idx * page_size)},
+                    timeout=5,
+                )
+                items.extend(((rp.json().get("data") or {}).get("rank_list")) or [])
+            codes: list[str] = []
+            for row in items:
+                raw_c = str(row.get("code", "")).strip().upper()
+                c6 = re.sub(r"^(SH|SZ|BJ)", "", raw_c)
+                if re.fullmatch(r"\d{6}", c6):
+                    codes.append(c6)
+            return priority_idx, sw_name, codes
+        except Exception:
+            return priority_idx, sw_name, []
+
+    fetched_batches: list[tuple[int, str, list[str]]] = []
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [
+            executor.submit(_fetch_one_sw_board, idx, sw_code, sw_name)
+            for idx, (sw_code, sw_name) in enumerate(catalog)
+        ]
+        for fut in as_completed(futures):
+            fetched_batches.append(fut.result())
+
+    # Sort strictly by priority_idx so 801081 (半导体 -> 半导体与通信) applies before 801080 (电子)
+    fetched_batches.sort(key=lambda item: item[0])
+
+    records: list[dict[str, str]] = []
+    ok_boards = 0
+    for _, sw_name, codes in fetched_batches:
+        if not codes:
+            continue
+        ok_boards += 1
+        major = map_sub_industry_to_major(sw_name)
+        for c6 in codes:
+            records.append({"代码": c6, "大类行业": major, "细分行业": sw_name})
+
+    if not records:
+        return pd.DataFrame(), 0
+    df = pd.DataFrame(records).drop_duplicates(subset=["代码"], keep="first").reset_index(drop=True)
+    return df, ok_boards
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def get_industry_mapping() -> pd.DataFrame:
+    """Fetch online A-share -> 30-major-industry mapping table (24-hour memory cache).
+
+    - Primary: AkShare Eastmoney `stock_board_industry_name_em` + `stock_board_industry_cons_em`
+      accelerated via `ThreadPoolExecutor(max_workers=8)`.
+    - High-availability online fallback: AkShare Shenwan 31 Level-1 + Semiconductor Level-2
+      concurrent constituent loader via Tencent's Shenwan board endpoint (~2.3s for 5,200+ stocks).
+    - Guarantees strictly one primary major industry (within `STANDARD_INDUSTRIES_30`) per stock.
+      Unmatched or newly listed stocks are left-joined into `"综合"` when merged with
+      `get_market_snapshot()`.
+
+    Returns DataFrame with columns: 代码, 大类行业, 细分行业.
+    """
+    errors: list[str] = []
+
+    # 1) Primary: Eastmoney AkShare industry boards (with fast timeout ceiling)
+    if (
+        hasattr(ak, "stock_board_industry_name_em")
+        and hasattr(ak, "stock_board_industry_cons_em")
+        and _is_em_available()
+    ):
+        ak_cfg = None
+        old_timeout = None
+        try:
+            from akshare.utils.context import config as ak_cfg  # type: ignore
+
+            old_timeout = ak_cfg.timeout
+            ak_cfg.timeout = 2.5
+        except Exception:
+            ak_cfg = None
+        try:
+            em_df, em_boards = _fetch_industry_mapping_em(max_workers=8)
+            if len(em_df) >= 2000:
+                em_df.attrs["source"] = f"AkShare · 东方财富行业板块 ({em_boards} 个细分合并至 30 大类)"
+                em_df.attrs["board_count"] = em_boards
+                em_df.attrs["updated_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                return em_df
+            errors.append(f"东方财富行业成分覆盖不足 ({len(em_df)} 只)")
+        except Exception as exc:
+            _mark_em_cooldown()
+            errors.append(f"东方财富行业接口异常: {type(exc).__name__}")
+        finally:
+            if ak_cfg is not None and old_timeout is not None:
+                ak_cfg.timeout = old_timeout
+
+    # 2) High-availability online fallback: Shenwan 31 L1 + Semiconductor L2 concurrent fetch (~2.3s)
+    try:
+        sw_df, sw_boards = _fetch_industry_mapping_sw_concurrent(max_workers=8)
+        if not sw_df.empty:
+            sw_df.attrs["source"] = f"AkShare · 申万行业体系 ({sw_boards} 个板块合并至 30 大类)"
+            sw_df.attrs["board_count"] = sw_boards
+            sw_df.attrs["updated_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            return sw_df
+    except Exception as exc:
+        errors.append(f"申万在线行业接口异常: {type(exc).__name__}")
+
+    # 3) Ultimate safe empty frame (Left Join in sector_engine will place all stocks cleanly into 综合)
+    empty_df = pd.DataFrame(columns=["代码", "大类行业", "细分行业"])
+    empty_df.attrs["source"] = "在线行业映射降级（全部归入综合）"
+    empty_df.attrs["board_count"] = 0
+    empty_df.attrs["error"] = "；".join(errors)
+    empty_df.attrs["updated_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return empty_df
+
+
+def attach_industry_to_snapshot(
+    snapshot_df: pd.DataFrame,
+    industry_map_df: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Left-join full A-share snapshot with 30-industry mapping ensuring 100% single-sector coverage.
+
+    Guarantees:
+    - Exact 1-to-1 preservation of all stocks in `snapshot_df` (no duplicates, no drops).
+    - Every unmatched, newly listed, or BSE stock automatically falls back to `"综合"`.
+    - Sum of constituent counts across the 30 major industries strictly equals `len(snapshot_df)`.
+    """
+    if snapshot_df is None or snapshot_df.empty:
+        out = pd.DataFrame(columns=[*SNAPSHOT_COLUMNS, "搜索标签", "大类行业", "细分行业"])
+        out.attrs["matched_count"] = 0
+        out.attrs["fallback_count"] = 0
+        return out
+
+    base = snapshot_df.drop_duplicates(subset=["代码"], keep="first").copy()
+    map_df = industry_map_df if industry_map_df is not None else get_industry_mapping()
+
+    if map_df is not None and not map_df.empty and {"代码", "大类行业"}.issubset(map_df.columns):
+        clean_map = map_df[["代码", "大类行业", *( ["细分行业"] if "细分行业" in map_df.columns else [] )]].copy()
+        clean_map["代码"] = _normalize_code_series(clean_map["代码"])
+        clean_map = clean_map.drop_duplicates(subset=["代码"], keep="first")
+        if "细分行业" not in clean_map.columns:
+            clean_map["细分行业"] = clean_map["大类行业"]
+        merged = base.merge(clean_map, on="代码", how="left")
+    else:
+        merged = base.copy()
+        merged["大类行业"] = pd.NA
+        merged["细分行业"] = pd.NA
+
+    matched_mask = merged["大类行业"].notna() & merged["大类行业"].isin(_STANDARD_INDUSTRY_SET)
+    matched_count = int(matched_mask.sum())
+    fallback_count = int(len(merged) - matched_count)
+
+    merged["大类行业"] = merged["大类行业"].where(matched_mask, "综合").astype(str)
+    merged["细分行业"] = merged["细分行业"].where(matched_mask, "综合/未分类新股").astype(str)
+
+    merged.attrs.update(snapshot_df.attrs)
+    merged.attrs["industry_source"] = (
+        map_df.attrs.get("source", "AkShare 行业映射") if map_df is not None else "综合兜底"
+    )
+    merged.attrs["matched_count"] = matched_count
+    merged.attrs["fallback_count"] = fallback_count
+    return merged
 
 
 # ---------------------------------------------------------------------------

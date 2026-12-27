@@ -4,7 +4,7 @@
 >
 > 💻 **Windows 桌面版下载（免装 Python，双击运行）**：[前往 Releases 页面下载 v1.0.0](https://github.com/shichaoyu2968-wq/QuantPulse-A/releases)
 
-**QuantPulse-A** 是基于 Python 与 Streamlit 构建的轻量级现代量化金融终端，面向 A 股现货与场内 ETF 期权市场，覆盖**个股量价与风险画像**、**我的自选池实时看板**、**5 维度多因子综合评价模型**、**股票池异动监测与事件研究回测**、**时间序列计量诊断与 GARCH 波动率预测**以及**期权 BSM 定价、隐含波动率微笑与 PCR 市场情绪研判**六大核心模块。
+**QuantPulse-A** 是基于 Python 与 Streamlit 构建的轻量级现代量化金融终端，面向 A 股现货与场内 ETF 期权市场，覆盖**个股量价与风险画像**、**我的自选池实时看板**、**5 维度多因子综合评价模型**、**股票池异动监测与事件研究回测**、**时间序列计量诊断与 GARCH 波动率预测**、**期权 BSM 定价与 PCR 情绪研判**以及**全市场 30 大类行业全景与板块评分**七大核心模块。
 
 ---
 
@@ -24,14 +24,15 @@
 
 ```text
 QuantPulse-A/
-├── app.py              # Streamlit 主入口、终端样式注入、侧边栏路由与 6 大业务页面可视化
+├── app.py              # Streamlit 主入口、终端样式注入、侧边栏路由与 7 大业务页面可视化
 ├── run_desktop.py      # Windows 桌面端启动入口（自动拉起本地 Streamlit 并打开默认浏览器）
-├── data_loader.py      # AkShare 纯在线数据层（24h A股代码表 + 按需全市场快照 + 日线/期权并发拉取）
+├── data_loader.py      # AkShare 纯在线数据层（24h A股代码表/30大类行业映射 + 按需全市场快照 + 日线/期权并发拉取）
 ├── technical.py        # 技术指标（MA5/20/60、MACD）与风险画像指标（波动率、回撤、夏普、95% VaR）
 ├── scanner.py          # BaseAnomalyRule 抽象基类、3 大异动监测规则与 5/10/20 日事件研究（Event Study）
 ├── timeseries.py       # 对数收益率、ADF 平稳性检验、偏度/峰度/JB 检验、Hurst 指数与 GARCH(1,1) 预测
 ├── options_engine.py   # BasePricingModel 抽象基类、手写 BSM 定价与 5 大 Greeks、Brent IV 反解及 PCR 情绪评级
 ├── scoring_model.py    # 5 维度学术多因子综合评价引擎（0-100 分多空打分、手动调权归一化与当日评分缓存）
+├── sector_engine.py    # 全市场 5500+ A 股向量化 4 维度截面评分与 30 大类行业聚合排序引擎
 ├── requirements.txt    # Python 第三方依赖清单
 ├── .gitignore          # Git 忽略规则（自动排除 dist/build/*.exe/*.zip/watchlist_config.json 等）
 └── README.md           # 项目说明文档
@@ -40,7 +41,7 @@ QuantPulse-A/
 
 ---
 
-## 🧭 六大功能模块概览
+## 🧭 七大功能模块概览
 
 1. **📈 个股量价与风险画像**
    - 基于全 A 股快照提供代码/中文名称双向模糊搜索（格式 `"600519 - 贵州茅台"`），顶部大号醒目展示标的现价与红涨绿跌涨跌幅，并提供 `⭐ 加入自选` / `✅ 已在自选（点击移出）` 一键联动按钮。
@@ -60,6 +61,9 @@ QuantPulse-A/
 6. **🎯 期权定价与情绪研判**
    - 在线拉取上证 50ETF（`510050`）与沪深 300ETF（`510300`）各到期月份实时期权链，计算成交量 PCR、持仓量 PCR、综合情绪评级、平值隐含波动率（ATM IV）与隐波偏度，绘制 PCR 情绪仪表盘与隐含波动率微笑曲线。
    - 内置交互式 BSM 期权定价与 Greeks 计算器（支持一键同步当前标的 ATM 参数），实时计算理论价格、时间价值、五大 Greeks 及价格-Delta 敏感度曲线。
+7. **🏭 全市场行业全景**
+   - 通过 `get_industry_mapping()`（24 小时内存缓存 + 8 线程并发）将全 A 股归类至 **30 个标准大类行业**（对齐申万一级行业体系），并与全市场实时快照严格左连接（未匹配及新股自动兜底归入「综合」，确保 30 行业成分总数严格等于全 A 股总数）。
+   - 全市场 5,500+ 只股票基于截面字段纯向量化极速打分（趋势动量 35% + 量价活跃度 25% + 估值性价比 20% + 波动稳健度 20%），支持在「等权平均」与「总市值加权」间实时切换，提供 Plotly 行业横向条形图 / Treemap 行业热力图、30 大行业排行榜与单行业全量成分股明细钻取，支持一键加自选或跳转个股 K 线与 5 维度深度评分。
 
 ---
 
@@ -209,7 +213,7 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-启动后浏览器将自动打开 `http://localhost:8501`，即可通过左侧导航栏切换六大分析模块。
+启动后浏览器将自动打开 `http://localhost:8501`，即可通过左侧导航栏切换七大分析模块。
 
 ### 4. Windows 桌面版运行与自行打包（`.exe`）
 
@@ -221,7 +225,7 @@ pip install pyinstaller
 python -m PyInstaller --clean --noconfirm --onedir --name QuantPulse-A `
   --add-data "app.py;." --add-data "data_loader.py;." --add-data "technical.py;." `
   --add-data "scanner.py;." --add-data "timeseries.py;." --add-data "options_engine.py;." `
-  --add-data "scoring_model.py;." `
+  --add-data "scoring_model.py;." --add-data "sector_engine.py;." `
   --collect-all streamlit --collect-all akshare --collect-all plotly `
   --collect-all arch --collect-all statsmodels --collect-all scipy `
   --copy-metadata streamlit --copy-metadata akshare --copy-metadata plotly `

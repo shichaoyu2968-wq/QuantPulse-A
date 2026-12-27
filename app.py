@@ -18,6 +18,7 @@ from data_loader import (
     fetch_etf_option_expiries,
     fetch_stock_daily,
     fetch_stocks_daily_concurrent,
+    get_industry_mapping,
     get_market_snapshot,
     get_stock_list,
     get_stock_short_name,
@@ -47,6 +48,7 @@ MENU_SCORING_MODEL = "🏆 股票综合评价模型"
 MENU_POOL_MONITOR = "🔍 股票池异动监测"
 MENU_TIMESERIES_LAB = "📊 时间序列实验室"
 MENU_OPTIONS_SENTIMENT = "🎯 期权定价与情绪研判"
+MENU_INDUSTRY_PANORAMA = "🏭 全市场行业全景"
 
 MENU_ITEMS = [
     MENU_STOCK_PROFILE,
@@ -55,6 +57,7 @@ MENU_ITEMS = [
     MENU_POOL_MONITOR,
     MENU_TIMESERIES_LAB,
     MENU_OPTIONS_SENTIMENT,
+    MENU_INDUSTRY_PANORAMA,
 ]
 
 RANGE_OPTIONS: dict[str, int] = {
@@ -107,6 +110,11 @@ PAGE_META = {
     MENU_OPTIONS_SENTIMENT: {
         "code": "MOD-04 · OPTIONS & SENTIMENT",
         "subtitle": "实时拉取上证50ETF/沪深300ETF 期权链，测算 PCR 市场情绪、隐含波动率微笑曲线与交互式 BSM 定价。",
+        "cards": [],
+    },
+    MENU_INDUSTRY_PANORAMA: {
+        "code": "MOD-06 · INDUSTRY PANORAMA",
+        "subtitle": "全 A 股 30 大类行业 100% 全覆盖，基于全市场截面数据极速向量化评分、板块排序与成分股明细钻取。",
         "cards": [],
     },
 }
@@ -776,7 +784,7 @@ def render_sidebar() -> str:
             <div>WATCHLIST · 当前自选 <span style="color:#38BDF8;font-weight:700;">{wl_count}</span> 只</div>
             <div>INDEX · 全A股代码表 (24h)</div>
             <div>SNAPSHOT · 自选快照 (按需 5m)</div>
-            <div>BUILD · v1.3 Fast & Persistent</div>
+            <div>BUILD · v1.4 Industry Panorama</div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -890,6 +898,12 @@ def _jump_to_stock_detail(code: str) -> None:
     st.session_state["qp_selected_stock_code"] = code
     st.session_state["qp_active_menu"] = MENU_STOCK_PROFILE
     st.session_state.pop("qp_equity_search_box", None)
+
+
+def _jump_to_scoring_model(code: str) -> None:
+    st.session_state["qp_score_selected_code"] = code
+    st.session_state["qp_active_menu"] = MENU_SCORING_MODEL
+    st.session_state.pop("qp_score_search_box", None)
 
 
 def _remove_from_watchlist(code: str) -> None:
@@ -3784,6 +3798,640 @@ def render_scoring_model_page() -> None:
     )
 
 
+def _style_cn_pct_cell(val: Any) -> str:
+    """Apply Chinese market red-up / green-down styling for numeric percentage cells."""
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return "color: #94A3B8;"
+    if not math.isfinite(num) or abs(num) < 0.005:
+        return "color: #94A3B8;"
+    if num > 0:
+        return "color: #F87171; font-weight: 700;"
+    return "color: #34D399; font-weight: 700;"
+
+
+def _style_rating_cell(val: Any) -> str:
+    """Color-code 5-tier Chinese bullish/bearish rating text."""
+    palette = {
+        "强烈看涨": "color: #FCA5A5; font-weight: 700;",
+        "偏多看涨": "color: #FCD34D; font-weight: 700;",
+        "中性观望": "color: #7DD3FC; font-weight: 600;",
+        "偏空谨慎": "color: #6EE7B7; font-weight: 600;",
+        "明显看跌": "color: #10B981; font-weight: 700;",
+    }
+    return palette.get(str(val), "color: #CBD5E1;")
+
+
+_SECTOR_SCORE_COLORSCALE: list[list[Any]] = [
+    [0.00, "#10B981"],
+    [0.35, "#34D399"],
+    [0.52, "#38BDF8"],
+    [0.72, "#F59E0B"],
+    [1.00, "#EF4444"],
+]
+
+
+def build_sector_bar_figure(sectors_df: pd.DataFrame, weighting_label: str) -> go.Figure:
+    """Build horizontal Plotly bar chart of all 30 major industries sorted high-to-low."""
+    df_plot = sectors_df.copy()
+    scores = df_plot["行业综合评分"].astype(float)
+    cmin = max(0.0, float(scores.min()) - 4.0) if not scores.empty else 0.0
+    cmax = min(100.0, float(scores.max()) + 4.0) if not scores.empty else 100.0
+    if cmax - cmin < 15.0:
+        cmin, cmax = 20.0, 90.0
+
+    y_labels = [f"#{int(r)}  {name}" for r, name in zip(df_plot["排名"], df_plot["大类行业"])]
+    bar_text = [
+        f" {sc:.1f}分  ({pct:+.2f}% · {int(cnt)}只)"
+        for sc, pct, cnt in zip(df_plot["行业综合评分"], df_plot["平均涨跌幅"], df_plot["成分股数量"])
+    ]
+
+    customdata = list(
+        zip(
+            df_plot["大类行业"],
+            df_plot["成分股数量"],
+            df_plot["平均涨跌幅"],
+            df_plot["高分股占比"],
+            df_plot["最高分龙头"],
+            df_plot["领涨标的"],
+            df_plot["行业总市值(亿)"],
+        )
+    )
+
+    fig = go.Figure(
+        go.Bar(
+            x=df_plot["行业综合评分"],
+            y=y_labels,
+            orientation="h",
+            text=bar_text,
+            textposition="outside",
+            textfont={"size": 11, "color": "#CBD5E1", "family": "JetBrains Mono, Consolas, monospace"},
+            marker={
+                "color": df_plot["行业综合评分"],
+                "colorscale": _SECTOR_SCORE_COLORSCALE,
+                "cmin": cmin,
+                "cmax": cmax,
+                "line": {"color": "rgba(15, 23, 42, 0.75)", "width": 0.8},
+                "colorbar": {
+                    "title": {"text": "综合评分", "font": {"color": "#94A3B8", "size": 11}},
+                    "tickfont": {"color": "#94A3B8", "size": 10},
+                    "thickness": 12,
+                    "len": 0.72,
+                },
+            },
+            customdata=customdata,
+            hovertemplate=(
+                "<b>%{customdata[0]}</b><br>"
+                "行业综合评分: <b>%{x:.1f} 分</b><br>"
+                "平均涨跌幅: <b>%{customdata[2]:+.2f}%</b><br>"
+                "成分股数量: %{customdata[1]} 只（总市值 %{customdata[6]:,.0f} 亿）<br>"
+                "高分股占比(≥70分): %{customdata[3]:.1f}%<br>"
+                "最高分龙头: %{customdata[4]}<br>"
+                "板块领涨: %{customdata[5]}"
+                "<extra></extra>"
+            ),
+        )
+    )
+
+    max_x = max(100.0, float(scores.max()) + 22.0) if not scores.empty else 115.0
+    fig.update_layout(
+        title={
+            "text": f"A 股 30 大类行业综合评分全景排行（{weighting_label} · 从高到低）",
+            "font": {"size": 15, "color": "#F8FAFC"},
+            "x": 0.01,
+            "xanchor": "left",
+        },
+        height=780,
+        margin={"l": 16, "r": 24, "t": 54, "b": 24},
+        paper_bgcolor="rgba(15, 23, 42, 0.55)",
+        plot_bgcolor="rgba(11, 17, 30, 0.88)",
+        font={"color": "#CBD5E1", "size": 12},
+        xaxis={
+            "title": "行业综合评分 (0–100)",
+            "range": [0, min(124.0, max_x)],
+            "showgrid": True,
+            "gridcolor": "rgba(148, 163, 184, 0.10)",
+            "linecolor": "rgba(148, 163, 184, 0.20)",
+            "tickfont": {"color": "#94A3B8"},
+        },
+        yaxis={
+            "autorange": "reversed",
+            "showgrid": False,
+            "tickfont": {"color": "#E2E8F0", "size": 12},
+        },
+        hoverlabel={
+            "bgcolor": "rgba(15, 23, 42, 0.96)",
+            "bordercolor": "rgba(56, 189, 248, 0.48)",
+            "font": {"color": "#F8FAFC", "size": 12},
+        },
+    )
+    return fig
+
+
+def build_sector_treemap_figure(sectors_df: pd.DataFrame, weighting_label: str) -> go.Figure:
+    """Build Plotly Treemap heatmap sized by industry market cap (or stock count) & colored by score."""
+    df_plot = sectors_df.loc[sectors_df["成分股数量"] > 0].copy()
+    use_mcap_size = bool((df_plot["行业总市值(亿)"] > 0).any())
+    size_values = df_plot["行业总市值(亿)"].clip(lower=1.0) if use_mcap_size else df_plot["成分股数量"].clip(lower=1)
+    size_desc = "面积=行业总市值" if use_mcap_size else "面积=成分股数"
+
+    scores = df_plot["行业综合评分"].astype(float)
+    cmin = max(0.0, float(scores.min()) - 4.0) if not scores.empty else 0.0
+    cmax = min(100.0, float(scores.max()) + 4.0) if not scores.empty else 100.0
+    if cmax - cmin < 15.0:
+        cmin, cmax = 20.0, 90.0
+
+    labels = df_plot["大类行业"].tolist()
+    parents = [""] * len(labels)
+    tile_text = [
+        f"<b>#{int(r)} {name}</b><br>{sc:.1f}分 | {pct:+.2f}%<br>{int(cnt)}只"
+        for r, name, sc, pct, cnt in zip(
+            df_plot["排名"],
+            df_plot["大类行业"],
+            df_plot["行业综合评分"],
+            df_plot["平均涨跌幅"],
+            df_plot["成分股数量"],
+        )
+    ]
+    customdata = list(
+        zip(
+            df_plot["排名"],
+            df_plot["成分股数量"],
+            df_plot["平均涨跌幅"],
+            df_plot["高分股占比"],
+            df_plot["最高分龙头"],
+            df_plot["领涨标的"],
+            df_plot["行业总市值(亿)"],
+        )
+    )
+
+    fig = go.Figure(
+        go.Treemap(
+            labels=labels,
+            parents=parents,
+            values=size_values,
+            text=tile_text,
+            textinfo="text",
+            textfont={"size": 12, "color": "#F8FAFC"},
+            marker={
+                "colors": df_plot["行业综合评分"],
+                "colorscale": _SECTOR_SCORE_COLORSCALE,
+                "cmin": cmin,
+                "cmax": cmax,
+                "line": {"color": "#0B111E", "width": 2},
+                "colorbar": {
+                    "title": {"text": "行业评分", "font": {"color": "#94A3B8", "size": 11}},
+                    "tickfont": {"color": "#94A3B8", "size": 10},
+                    "thickness": 12,
+                },
+            },
+            customdata=customdata,
+            hovertemplate=(
+                "<b>#%{customdata[0]} %{label}</b><br>"
+                "行业综合评分: <b>%{color:.1f} 分</b><br>"
+                "平均涨跌幅: <b>%{customdata[2]:+.2f}%</b><br>"
+                "成分股数量: %{customdata[1]} 只（总市值 %{customdata[6]:,.0f} 亿）<br>"
+                "高分股占比(≥70分): %{customdata[3]:.1f}%<br>"
+                "最高分龙头: %{customdata[4]}<br>"
+                "板块领涨: %{customdata[5]}"
+                "<extra></extra>"
+            ),
+        )
+    )
+    fig.update_layout(
+        title={
+            "text": f"A 股 30 大类行业评分热力图（{weighting_label} · {size_desc} · 颜色=评分高低）",
+            "font": {"size": 15, "color": "#F8FAFC"},
+            "x": 0.01,
+            "xanchor": "left",
+        },
+        height=600,
+        margin={"l": 12, "r": 12, "t": 52, "b": 16},
+        paper_bgcolor="rgba(15, 23, 42, 0.55)",
+        font={"color": "#CBD5E1"},
+        hoverlabel={
+            "bgcolor": "rgba(15, 23, 42, 0.96)",
+            "bordercolor": "rgba(56, 189, 248, 0.48)",
+            "font": {"color": "#F8FAFC", "size": 12},
+        },
+    )
+    return fig
+
+
+def render_industry_panorama_page() -> None:
+    """Module 7: Full A-share 30-sector panorama, vectorized scoring & constituent drilldown."""
+    render_page_header(MENU_INDUSTRY_PANORAMA, status_tag="FULL MARKET · 30 SECTORS")
+
+    from sector_engine import SECTOR_FACTOR_SPECS, build_industry_panorama
+
+    # Top controls: weighting toggle, chart view toggle, and live refresh button
+    c_wt, c_viz, c_ref = st.columns([2.2, 2.2, 1.2])
+    with c_wt:
+        weighting_label = st.radio(
+            "行业评分加权方式",
+            options=["等权平均", "总市值加权"],
+            horizontal=True,
+            key="qp_sector_weighting",
+        )
+    with c_viz:
+        chart_mode = st.radio(
+            "全景图视图",
+            options=["横向条形图", "行业热力图 (Treemap)"],
+            horizontal=True,
+            key="qp_sector_chart_mode",
+        )
+    with c_ref:
+        st.markdown("<div style='height: 1.55rem;'></div>", unsafe_allow_html=True)
+        if st.button("🔄 刷新全市场评分", use_container_width=True, key="qp_sector_refresh_btn"):
+            get_market_snapshot.clear()
+            get_industry_mapping.clear()
+            st.rerun()
+
+    weighting_key = "mcap" if weighting_label == "总市值加权" else "equal"
+
+    # Load cached online snapshot (5m) & 30-sector industry map (24h), then run vectorized scoring (~50ms)
+    with st.spinner("正在拉取全 A 股实时截面快照与 30 大类行业映射（内存缓存加速 · 向量化极速评分）..."):
+        try:
+            snapshot_df = get_market_snapshot()
+            industry_map_df = get_industry_mapping()
+            panorama = build_industry_panorama(
+                weighting=weighting_key,
+                snapshot_df=snapshot_df,
+                industry_map_df=industry_map_df,
+            )
+        except Exception as exc:
+            st.error(f"无法构建全市场行业全景评分：{exc}")
+            return
+
+    stocks_df: pd.DataFrame = panorama["stocks_df"]
+    sectors_df: pd.DataFrame = panorama["sectors_df"]
+    meta: dict[str, Any] = panorama["meta"]
+
+    if stocks_df.empty:
+        st.warning("当前全市场行情快照为空，请点击「🔄 刷新全市场评分」重试。")
+        return
+
+    if meta["degraded_fields"]:
+        st.info(
+            f"当前在线快照缺少部分扩展字段（{', '.join(meta['degraded_fields'])}），"
+            "评分引擎已自动按可用因子权重重新归一化兼容计算。"
+        )
+
+    if weighting_key == "mcap" and not meta["has_mcap"]:
+        st.warning("当前快照源暂未提供总市值字段，已自动降级为等权平均分计算。")
+
+    # Collapsible 4-dimension cross-sectional scoring methodology note
+    with st.expander("📐 全市场截面极速评分模型说明（纯向量化分位数打分 · 4 维度 0–100 分）", expanded=False):
+        method_df = pd.DataFrame(
+            [
+                {
+                    "评分维度": spec["name"],
+                    "权重": f"{int(spec['weight'] * 100)}%",
+                    "向量化计算逻辑": spec["desc"],
+                }
+                for spec in SECTOR_FACTOR_SPECS
+            ]
+        )
+        st.dataframe(method_df, use_container_width=True, hide_index=True)
+        st.caption(
+            "行业 100% 全覆盖兜底策略：将全 A 股实时快照代码与 30 大类行业映射表严格左连接（Left Join），"
+            "每只股票仅归属一个主行业；北交所或新上市暂未纳入细分板块的标的自动归入「综合」类，"
+            f"当前 30 大类行业合计 {meta['sum_sector_stocks']:,} 只 == 全市场 A 股总数 {meta['total_stocks']:,} 只。"
+        )
+
+    # Coverage & source banner
+    st.markdown(
+        f"""
+        <div class="qp-quote-banner">
+            <span class="qp-quote-title">
+                全市场 30 大类行业实时全景（共覆盖 {meta['total_stocks']:,} 只 A 股 · 全市场均分 {meta['market_avg_score']:.1f} 分）
+            </span>
+            <span class="qp-quote-meta">
+                行业直连 {meta['matched_count']:,} 只 + 综合兜底 {meta['fallback_count']:,} 只 ｜ 快照时间 {html.escape(meta['updated_at'])} ｜ {html.escape(meta['snapshot_source'])} ｜ {html.escape(meta['industry_source'])}
+            </span>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # Top 4 KPI summary cards
+    strongest = meta.get("strongest_sector") or {}
+    weakest = meta.get("weakest_sector") or {}
+    k1, k2, k3, k4 = st.columns(4)
+    with k1:
+        st.metric(
+            "全 A 股覆盖总数",
+            f"{meta['total_stocks']:,} 只",
+            delta=f"30 行业合计 {meta['sum_sector_stocks']:,} 只 (100%)",
+            delta_color="off",
+        )
+    with k2:
+        high_pct = (meta["high_score_count"] / meta["total_stocks"] * 100.0) if meta["total_stocks"] else 0.0
+        st.metric(
+            "行业大类数",
+            f"{meta['sector_count']} 类",
+            delta=f"高分股(≥70分) {meta['high_score_count']:,} 只 ({high_pct:.1f}%)",
+            delta_color="off",
+        )
+    with k3:
+        st.metric(
+            "最强行业（最高分）",
+            str(strongest.get("大类行业", "--")),
+            delta=f"{float(strongest.get('行业综合评分', 0.0)):.1f} 分 ｜ 均涨 {float(strongest.get('平均涨跌幅', 0.0)):+.2f}%",
+            delta_color="off",
+        )
+    with k4:
+        st.metric(
+            "最弱行业（最低分）",
+            str(weakest.get("大类行业", "--")),
+            delta=f"{float(weakest.get('行业综合评分', 0.0)):.1f} 分 ｜ 均涨 {float(weakest.get('平均涨跌幅', 0.0)):+.2f}%",
+            delta_color="off",
+        )
+
+    # =========================================================================
+    # Area 1: 30 大行业板块评分全景（Plotly 图表 + 完整 30 行业排行榜）
+    # =========================================================================
+    st.markdown('<div class="qp-section-title">📊 区域一：30 大行业板块评分全景</div>', unsafe_allow_html=True)
+
+    if chart_mode == "横向条形图":
+        sector_fig = build_sector_bar_figure(sectors_df, weighting_label=weighting_label)
+    else:
+        sector_fig = build_sector_treemap_figure(sectors_df, weighting_label=weighting_label)
+    st.plotly_chart(sector_fig, use_container_width=True)
+
+    st.markdown('<div class="qp-section-title">🏆 30 大类行业综合评分完整排行榜</div>', unsafe_allow_html=True)
+
+    sector_table_df = sectors_df[
+        [
+            "排名",
+            "大类行业",
+            "行业综合评分",
+            "行业评级",
+            "成分股数量",
+            "平均涨跌幅",
+            "高分股占比",
+            "行业总市值(亿)",
+            "最高分龙头",
+            "领涨标的",
+        ]
+    ].rename(
+        columns={
+            "成分股数量": "成分股数",
+            "平均涨跌幅": "平均涨跌幅(%)",
+            "高分股占比": "高分股占比(%)",
+            "行业总市值(亿)": "总市值(亿)",
+        }
+    )
+
+    styled_sectors = (
+        sector_table_df.style.map(_style_cn_pct_cell, subset=["平均涨跌幅(%)"])
+        .map(_style_rating_cell, subset=["行业评级"])
+        .format(
+            {
+                "平均涨跌幅(%)": "{:+.2f}%",
+                "总市值(亿)": "{:,.1f}",
+            },
+            na_rep="--",
+        )
+    )
+    st.dataframe(
+        styled_sectors,
+        use_container_width=True,
+        hide_index=True,
+        height=490,
+        column_config={
+            "排名": st.column_config.NumberColumn("排名", format="#%d", width="small"),
+            "大类行业": st.column_config.TextColumn("大类行业", width="medium"),
+            "行业综合评分": st.column_config.ProgressColumn(
+                "行业综合评分",
+                min_value=0.0,
+                max_value=100.0,
+                format="%.1f 分",
+            ),
+            "成分股数": st.column_config.NumberColumn("成分股数", format="%d 只", width="small"),
+            "高分股占比(%)": st.column_config.ProgressColumn(
+                "高分股占比(≥70分)",
+                min_value=0.0,
+                max_value=100.0,
+                format="%.1f%%",
+            ),
+        },
+    )
+
+    # =========================================================================
+    # Area 2: 行业成分股明细钻取（全覆盖 + 搜索 + 快捷自选/跳转）
+    # =========================================================================
+    st.markdown('<div class="qp-section-title">🔍 区域二：行业成分股明细钻取（全覆盖）</div>', unsafe_allow_html=True)
+
+    sector_options: list[str] = []
+    option_to_industry: dict[str, str] = {}
+    for _, s_row in sectors_df.iterrows():
+        s_name = str(s_row["大类行业"])
+        opt = f"{int(s_row['排名'])}. {s_name} (综合分: {float(s_row['行业综合评分']):.1f} | {int(s_row['成分股数量'])}只)"
+        sector_options.append(opt)
+        option_to_industry[opt] = s_name
+
+    f_col1, f_col2, f_col3 = st.columns([2.3, 1.9, 1.3])
+    with f_col1:
+        selected_sector_opt = st.selectbox(
+            "选择要钻取的大类行业（按行业综合评分从高到低排列）",
+            options=sector_options,
+            index=0,
+            key="qp_sector_drill_select",
+        )
+    with f_col2:
+        keyword = st.text_input(
+            "关键词搜股（输入代码或简称，如 600519 / 茅台 / 银行）",
+            value="",
+            placeholder="留空展示所选行业全部成分股...",
+            key="qp_sector_keyword_input",
+        ).strip()
+    with f_col3:
+        search_scope = st.radio(
+            "搜索范围",
+            options=["当前行业", "全市场"],
+            horizontal=True,
+            key="qp_sector_search_scope",
+        )
+
+    selected_industry = option_to_industry[selected_sector_opt]
+    sec_info = sectors_df.loc[sectors_df["大类行业"] == selected_industry].iloc[0]
+
+    # Compact selected-sector factor profile strip
+    st.markdown(
+        f"""
+        <div class="qp-quote-banner">
+            <span class="qp-quote-title">
+                #{int(sec_info['排名'])} {html.escape(selected_industry)} · 综合分 {float(sec_info['行业综合评分']):.1f}（{html.escape(str(sec_info['行业评级']))}）
+            </span>
+            <span class="qp-quote-meta">
+                共 {int(sec_info['成分股数量'])} 只成分股 ｜ 趋势动量 {float(sec_info['动量均分']):.1f} ｜ 量价活跃 {float(sec_info['量价均分']):.1f} ｜ 估值性价比 {float(sec_info['估值均分']):.1f} ｜ 波动稳健 {float(sec_info['稳健均分']):.1f}
+            </span>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # Filter constituent DataFrame (preserving full coverage of chosen sector when keyword is empty)
+    if search_scope == "全市场" and keyword:
+        view_df = stocks_df.copy()
+        scope_caption = f"全市场搜索结果（关键词：「{keyword}」）"
+    elif search_scope == "全市场" and not keyword:
+        view_df = stocks_df.copy()
+        scope_caption = f"全市场全部 {len(stocks_df):,} 只 A 股（按综合评分从高到低排序）"
+    else:
+        view_df = stocks_df.loc[stocks_df["大类行业"] == selected_industry].copy()
+        scope_caption = f"「{selected_industry}」行业全部成分股（共 {len(view_df)} 只，按个股评分从高到低排序）"
+
+    if keyword:
+        kw_lower = keyword.lower()
+        match_mask = (
+            view_df["代码"].astype(str).str.lower().str.contains(kw_lower, na=False, regex=False)
+            | view_df["名称"].astype(str).str.lower().str.contains(kw_lower, na=False, regex=False)
+            | view_df["大类行业"].astype(str).str.lower().str.contains(kw_lower, na=False, regex=False)
+        )
+        view_df = view_df.loc[match_mask].copy()
+        scope_caption = f"{scope_caption} · 命中 {len(view_df):,} 只"
+
+    view_df = view_df.reset_index(drop=True)
+    st.caption(f"{scope_caption}（提示：可直接点击表格任意一行选中股票，或使用下方快捷操作栏一键加自选/跳转K线与深度评分）")
+
+    if view_df.empty:
+        st.info("未找到匹配当前关键词的股票，请尝试更换关键词或切换至「全市场」搜索范围。")
+        return
+
+    rank_col = "全市场排名" if search_scope == "全市场" else "行业内排名"
+    base_cols = [
+        rank_col,
+        "代码",
+        "名称",
+        *(["大类行业"] if search_scope == "全市场" else []),
+        "最新价",
+        "涨跌幅",
+        "60日涨跌幅",
+        "量比",
+        "总市值(亿)",
+        "综合评分",
+        "多空评级",
+    ]
+    constituent_display = view_df[base_cols].rename(
+        columns={
+            rank_col: "排名",
+            "综合评分": "个股评分",
+            "多空评级": "评级",
+        }
+    )
+
+    col_cfg: dict[str, Any] = {
+        "排名": st.column_config.NumberColumn("排名", format="#%d", width="small"),
+        "代码": st.column_config.TextColumn("代码", width="small"),
+        "名称": st.column_config.TextColumn("名称", width="small"),
+        "最新价": st.column_config.NumberColumn("最新价", format="¥%.2f"),
+        "涨跌幅": st.column_config.NumberColumn("涨跌幅(%)", format="%+.2f%%"),
+        "60日涨跌幅": st.column_config.NumberColumn("60日涨跌幅(%)", format="%+.2f%%"),
+        "量比": st.column_config.NumberColumn("量比", format="%.2f"),
+        "总市值(亿)": st.column_config.NumberColumn("总市值(亿)", format="%.1f"),
+        "个股评分": st.column_config.ProgressColumn(
+            "个股评分",
+            min_value=0.0,
+            max_value=100.0,
+            format="%.1f 分",
+        ),
+        "评级": st.column_config.TextColumn("评级", width="small"),
+    }
+
+    # Style cells cleanly for up to 1,200 rows; for full 5,500+ unfiltered dump keep raw fast rendering
+    if len(constituent_display) <= 1200:
+        table_payload: Any = (
+            constituent_display.style.map(_style_cn_pct_cell, subset=["涨跌幅", "60日涨跌幅"])
+            .map(_style_rating_cell, subset=["评级"])
+            .format(
+                {
+                    "最新价": "¥{:.2f}",
+                    "涨跌幅": "{:+.2f}%",
+                    "60日涨跌幅": "{:+.2f}%",
+                    "量比": "{:.2f}",
+                    "总市值(亿)": "{:,.1f}",
+                },
+                na_rep="--",
+            )
+        )
+    else:
+        table_payload = constituent_display
+
+    table_event = st.dataframe(
+        table_payload,
+        use_container_width=True,
+        hide_index=True,
+        height=520,
+        column_config=col_cfg,
+        on_select="rerun",
+        selection_mode="single-row",
+        key="qp_sector_constituent_table",
+    )
+
+    # Resolve target stock from clicked table row (priority) or quick-action selectbox
+    clicked_rows = []
+    if table_event is not None and hasattr(table_event, "selection"):
+        clicked_rows = list(table_event.selection.get("rows", []))
+
+    quick_options = [
+        f"{row['代码']} - {row['名称']}（{row['大类行业']} · {float(row['综合评分']):.1f}分 · {row['多空评级']}）"
+        for _, row in view_df.iterrows()
+    ]
+    quick_opt_to_code = {opt: str(code) for opt, code in zip(quick_options, view_df["代码"])}
+
+    default_quick_idx = clicked_rows[0] if (clicked_rows and 0 <= clicked_rows[0] < len(quick_options)) else 0
+
+    st.markdown('<div class="qp-section-title">⚡ 标的快捷操作（一键加自选 / 跳转深度分析）</div>', unsafe_allow_html=True)
+    act_c1, act_c2, act_c3, act_c4 = st.columns([2.5, 1.15, 1.15, 1.15])
+
+    with act_c1:
+        picked_quick_label = st.selectbox(
+            "当前已选目标标的（已联动表格选中行，也可直接切换）"
+            if clicked_rows
+            else "选择目标标的（或直接点击上方表格任意一行）",
+            options=quick_options,
+            index=default_quick_idx,
+            key=f"qp_sector_action_box_{selected_industry}_{search_scope}_{keyword}_{default_quick_idx}",
+        )
+        action_code = quick_opt_to_code[picked_quick_label]
+
+    in_wl = action_code in st.session_state.watchlist
+    with act_c2:
+        st.markdown("<div style='height: 1.72rem;'></div>", unsafe_allow_html=True)
+        wl_btn_text = "✅ 移出自选" if in_wl else "⭐ 加入自选"
+        if st.button(wl_btn_text, use_container_width=True, key=f"qp_sector_wl_btn_{action_code}"):
+            if in_wl:
+                _set_watchlist([c for c in st.session_state.watchlist if c != action_code])
+                st.toast(f"已将 {action_code} 移出自选池")
+            else:
+                _set_watchlist([*st.session_state.watchlist, action_code])
+                st.toast(f"已将 {action_code} 加入自选池并持久化保存")
+            st.rerun()
+
+    with act_c3:
+        st.markdown("<div style='height: 1.72rem;'></div>", unsafe_allow_html=True)
+        st.button(
+            "📈 查看个股K线",
+            use_container_width=True,
+            key=f"qp_sector_jump_kline_{action_code}",
+            on_click=_jump_to_stock_detail,
+            args=(action_code,),
+        )
+
+    with act_c4:
+        st.markdown("<div style='height: 1.72rem;'></div>", unsafe_allow_html=True)
+        st.button(
+            "🏆 查看深度评分",
+            use_container_width=True,
+            key=f"qp_sector_jump_score_{action_code}",
+            on_click=_jump_to_scoring_model,
+            args=(action_code,),
+        )
+
+
 PAGE_ROUTES: dict[str, Callable[[], None]] = {
     MENU_STOCK_PROFILE: render_stock_profile_page,
     MENU_WATCHLIST: render_watchlist_page,
@@ -3791,6 +4439,7 @@ PAGE_ROUTES: dict[str, Callable[[], None]] = {
     MENU_POOL_MONITOR: render_pool_monitor_page,
     MENU_TIMESERIES_LAB: render_timeseries_lab_page,
     MENU_OPTIONS_SENTIMENT: render_options_sentiment_page,
+    MENU_INDUSTRY_PANORAMA: render_industry_panorama_page,
 }
 
 
