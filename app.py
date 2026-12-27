@@ -3810,37 +3810,46 @@ _ST_DATAFRAME_SUPPORTS_SELECT: bool = "on_select" in inspect.signature(st.datafr
 
 
 def _safe_st_dataframe(data: Any, **kwargs: Any) -> Any:
-    """Call st.dataframe with on_select/selection_mode only when supported by runtime Streamlit version."""
+    """Call st.dataframe with on_select/selection_mode safely across all Streamlit versions."""
     if not _ST_DATAFRAME_SUPPORTS_SELECT:
         kwargs.pop("on_select", None)
         kwargs.pop("selection_mode", None)
         kwargs.pop("key", None)
-    return st.dataframe(data, **kwargs)
+    try:
+        return st.dataframe(data, **kwargs)
+    except TypeError:
+        kwargs.pop("on_select", None)
+        kwargs.pop("selection_mode", None)
+        kwargs.pop("key", None)
+        return st.dataframe(data, **kwargs)
 
 
-def _style_cn_pct_cell(val: Any) -> str:
-    """Apply Chinese market red-up / green-down styling for numeric percentage cells."""
+def _format_cn_pct_badge(val: Any) -> str:
+    """Format percentage with Chinese red-up / green-down indicator (pure string, Styler-free)."""
     try:
         num = float(val)
     except (TypeError, ValueError):
-        return "color: #94A3B8;"
-    if not math.isfinite(num) or abs(num) < 0.005:
-        return "color: #94A3B8;"
+        return "--"
+    if not math.isfinite(num):
+        return "--"
+    if abs(num) < 0.005:
+        return "⚪ 0.00%"
     if num > 0:
-        return "color: #F87171; font-weight: 700;"
-    return "color: #34D399; font-weight: 700;"
+        return f"🔴 +{num:.2f}%"
+    return f"🟢 {num:.2f}%"
 
 
-def _style_rating_cell(val: Any) -> str:
-    """Color-code 5-tier Chinese bullish/bearish rating text."""
-    palette = {
-        "强烈看涨": "color: #FCA5A5; font-weight: 700;",
-        "偏多看涨": "color: #FCD34D; font-weight: 700;",
-        "中性观望": "color: #7DD3FC; font-weight: 600;",
-        "偏空谨慎": "color: #6EE7B7; font-weight: 600;",
-        "明显看跌": "color: #10B981; font-weight: 700;",
+def _format_rating_badge(val: Any) -> str:
+    """Format 5-tier Chinese rating with visual color dot (pure string, Styler-free)."""
+    icons = {
+        "强烈看涨": "🔴 强烈看涨",
+        "偏多看涨": "🟠 偏多看涨",
+        "中性观望": "🔵 中性观望",
+        "偏空谨慎": "🟢 偏空谨慎",
+        "明显看跌": "💚 明显看跌",
     }
-    return palette.get(str(val), "color: #CBD5E1;")
+    text = str(val or "--")
+    return icons.get(text, text)
 
 
 _SECTOR_SCORE_COLORSCALE: list[list[Any]] = [
@@ -4202,21 +4211,16 @@ def render_industry_panorama_page() -> None:
             "高分股占比": "高分股占比(%)",
             "行业总市值(亿)": "总市值(亿)",
         }
-    )
+    ).copy()
 
-    styled_sectors = (
-        sector_table_df.style.map(_style_cn_pct_cell, subset=["平均涨跌幅(%)"])
-        .map(_style_rating_cell, subset=["行业评级"])
-        .format(
-            {
-                "平均涨跌幅(%)": "{:+.2f}%",
-                "总市值(亿)": "{:,.1f}",
-            },
-            na_rep="--",
-        )
-    )
+    # Pure DataFrame + native column_config (never mix Pandas Styler with ProgressColumn!)
+    sector_table_df["行业评级"] = sector_table_df["行业评级"].map(_format_rating_badge)
+    sector_table_df["平均涨跌幅(%)"] = sector_table_df["平均涨跌幅(%)"].map(_format_cn_pct_badge)
+    sector_table_df["行业综合评分"] = pd.to_numeric(sector_table_df["行业综合评分"], errors="coerce").fillna(0.0)
+    sector_table_df["高分股占比(%)"] = pd.to_numeric(sector_table_df["高分股占比(%)"], errors="coerce").fillna(0.0)
+
     st.dataframe(
-        styled_sectors,
+        sector_table_df,
         use_container_width=True,
         hide_index=True,
         height=490,
@@ -4229,13 +4233,16 @@ def render_industry_panorama_page() -> None:
                 max_value=100.0,
                 format="%.1f 分",
             ),
+            "行业评级": st.column_config.TextColumn("行业评级", width="small"),
             "成分股数": st.column_config.NumberColumn("成分股数", format="%d 只", width="small"),
+            "平均涨跌幅(%)": st.column_config.TextColumn("平均涨跌幅", width="small"),
             "高分股占比(%)": st.column_config.ProgressColumn(
                 "高分股占比(≥70分)",
                 min_value=0.0,
                 max_value=100.0,
                 format="%.1f%%",
             ),
+            "总市值(亿)": st.column_config.NumberColumn("总市值(亿)", format="%.1f"),
         },
     )
 
@@ -4341,15 +4348,21 @@ def render_industry_panorama_page() -> None:
             "综合评分": "个股评分",
             "多空评级": "评级",
         }
-    )
+    ).copy()
+
+    # Pure DataFrame + native column_config (avoids Styler + ProgressColumn hang across Streamlit versions)
+    constituent_display["涨跌幅"] = constituent_display["涨跌幅"].map(_format_cn_pct_badge)
+    constituent_display["60日涨跌幅"] = constituent_display["60日涨跌幅"].map(_format_cn_pct_badge)
+    constituent_display["评级"] = constituent_display["评级"].map(_format_rating_badge)
+    constituent_display["个股评分"] = pd.to_numeric(constituent_display["个股评分"], errors="coerce").fillna(0.0)
 
     col_cfg: dict[str, Any] = {
         "排名": st.column_config.NumberColumn("排名", format="#%d", width="small"),
         "代码": st.column_config.TextColumn("代码", width="small"),
         "名称": st.column_config.TextColumn("名称", width="small"),
         "最新价": st.column_config.NumberColumn("最新价", format="¥%.2f"),
-        "涨跌幅": st.column_config.NumberColumn("涨跌幅(%)", format="%+.2f%%"),
-        "60日涨跌幅": st.column_config.NumberColumn("60日涨跌幅(%)", format="%+.2f%%"),
+        "涨跌幅": st.column_config.TextColumn("涨跌幅", width="small"),
+        "60日涨跌幅": st.column_config.TextColumn("60日涨跌幅", width="small"),
         "量比": st.column_config.NumberColumn("量比", format="%.2f"),
         "总市值(亿)": st.column_config.NumberColumn("总市值(亿)", format="%.1f"),
         "个股评分": st.column_config.ProgressColumn(
@@ -4361,27 +4374,8 @@ def render_industry_panorama_page() -> None:
         "评级": st.column_config.TextColumn("评级", width="small"),
     }
 
-    # Style cells cleanly for up to 1,200 rows; for full 5,500+ unfiltered dump keep raw fast rendering
-    if len(constituent_display) <= 1200:
-        table_payload: Any = (
-            constituent_display.style.map(_style_cn_pct_cell, subset=["涨跌幅", "60日涨跌幅"])
-            .map(_style_rating_cell, subset=["评级"])
-            .format(
-                {
-                    "最新价": "¥{:.2f}",
-                    "涨跌幅": "{:+.2f}%",
-                    "60日涨跌幅": "{:+.2f}%",
-                    "量比": "{:.2f}",
-                    "总市值(亿)": "{:,.1f}",
-                },
-                na_rep="--",
-            )
-        )
-    else:
-        table_payload = constituent_display
-
     table_event = _safe_st_dataframe(
-        table_payload,
+        constituent_display,
         use_container_width=True,
         hide_index=True,
         height=520,
@@ -4872,15 +4866,14 @@ def render_short_term_page() -> None:
             "形态标签": "形态类型标签",
             "触发详情": "触发详情说明",
         }
-    )
+    ).copy()
 
-    styled_board = (
-        board_display.style.map(_style_cn_pct_cell, subset=["涨跌幅"])
-        .format({"最新价": "¥{:.2f}", "涨跌幅": "{:+.2f}%"}, na_rep="--")
-    )
+    # Pure DataFrame + native column_config (eliminates Styler + ProgressColumn freeze on cloud Streamlit)
+    board_display["涨跌幅"] = board_display["涨跌幅"].map(_format_cn_pct_badge)
+    board_display["启动信号评分"] = pd.to_numeric(board_display["启动信号评分"], errors="coerce").fillna(0.0)
 
     table_evt = _safe_st_dataframe(
-        styled_board,
+        board_display,
         use_container_width=True,
         hide_index=True,
         height=440,
@@ -4889,6 +4882,8 @@ def render_short_term_page() -> None:
             "代码": st.column_config.TextColumn("代码", width="small"),
             "名称": st.column_config.TextColumn("名称", width="small"),
             "所属行业": st.column_config.TextColumn("所属行业", width="small"),
+            "最新价": st.column_config.NumberColumn("最新价", format="¥%.2f"),
+            "涨跌幅": st.column_config.TextColumn("涨跌幅", width="small"),
             "形态类型标签": st.column_config.TextColumn("形态类型标签", width="medium"),
             "启动信号评分": st.column_config.ProgressColumn(
                 "启动信号评分",
