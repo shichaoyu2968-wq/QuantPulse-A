@@ -4,6 +4,7 @@ build/
 *.exe
 *.zip
 *.spec
+!QuantPulse-A.spec
 
 # Python bytecode & virtual environments
 __pycache__/
