@@ -2,7 +2,7 @@
 
 > 🌐 **在线体验（免安装）**：[https://modelscope.cn/studios/scyscy123/QuantPulse-A2026](https://modelscope.cn/studios/scyscy123/QuantPulse-A2026)
 >
-> 💻 **Windows 桌面版下载（免装 Python，双击运行）**：[前往 Releases 页面下载 v1.0.0](https://github.com/shichaoyu2968-wq/QuantPulse-A/releases)
+> 💻 **Windows 桌面版下载（免装 Python，双击运行）**：[前往 Releases 页面下载最新版本 v1.1.0](https://github.com/shichaoyu2968-wq/QuantPulse-A/releases)
 
 **QuantPulse-A** 是基于 Python 与 Streamlit 构建的轻量级现代量化金融终端，面向 A 股现货与场内 ETF 期权市场，覆盖**个股量价与风险画像**、**我的自选池实时看板**、**5 维度多因子综合评价模型**、**股票池异动监测与事件研究回测**、**时间序列计量诊断与 GARCH 波动率预测**、**期权 BSM 定价与 PCR 情绪研判**、**全市场 30 大类行业全景与板块评分**以及**策略选股（突破 / 超短一夜持股 / 波段）**八大核心模块。
 
@@ -221,23 +221,15 @@ streamlit run app.py
 
 启动后浏览器将自动打开 `http://localhost:8501`，即可通过左侧导航栏切换八大分析模块。
 
-### 4. Windows 桌面版运行与自行打包（`.exe`）
+### 4. Windows 桌面版运行、云端自动发布与自行打包（`.exe`）
 
-- **直接下载使用（推荐）**：前往本仓库 [Releases 页面](https://github.com/shichaoyu2968-wq/QuantPulse-A/releases) 下载 `QuantPulse-A-Windows.zip`，解压后双击 `QuantPulse-A\QuantPulse-A.exe` 即可自动启动本地服务并打开浏览器，无需安装 Python。
-- **从源码自行打包**（基于 `run_desktop.py` 与 PyInstaller `--onedir` 模式）：
+- **直接下载使用（推荐）**：前往本仓库 [Releases 页面](https://github.com/shichaoyu2968-wq/QuantPulse-A/releases) 下载 `QuantPulse-A-Windows.zip`（或对应版本号压缩包），解压后双击 `QuantPulse-A\QuantPulse-A.exe` 即可自动启动本地服务并打开浏览器，无需安装 Python。
+- **GitHub Actions 自动云端打包发布**：本仓库内置 `.github/workflows/release-windows-exe.yml` 流水线，每当推送 `v*` 版本标签（如 `git tag v1.1.0 && git push origin v1.1.0`）或在 GitHub Actions 页面手动触发 `Build & Release Windows EXE` 时，会自动在纯净 Windows Runner 上构建 `.exe`、执行启动健康冒烟测试、生成 `SHA256SUMS.txt` 并发布至 GitHub Releases。
+- **从源码本地自行打包**（基于 `QuantPulse-A.spec` 与 PyInstaller `--onedir` 模式）：
 
 ```bash
 pip install pyinstaller
-python -m PyInstaller --clean --noconfirm --onedir --name QuantPulse-A `
-  --add-data "app.py;." --add-data "data_loader.py;." --add-data "technical.py;." `
-  --add-data "scanner.py;." --add-data "timeseries.py;." --add-data "options_engine.py;." `
-  --add-data "scoring_model.py;." --add-data "sector_engine.py;." `
-  --add-data "short_term_engine.py;." `
-  --collect-all streamlit --collect-all akshare --collect-all plotly `
-  --collect-all arch --collect-all statsmodels --collect-all scipy `
-  --copy-metadata streamlit --copy-metadata akshare --copy-metadata plotly `
-  --copy-metadata arch --copy-metadata statsmodels --copy-metadata scipy `
-  run_desktop.py
+python -m PyInstaller --clean --noconfirm QuantPulse-A.spec
 ```
 
 打包完成后双击 `dist/QuantPulse-A/QuantPulse-A.exe` 即可运行，自选股列表将自动持久化在 `.exe` 同级目录的 `watchlist_config.json` 中。
